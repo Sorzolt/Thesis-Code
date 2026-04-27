@@ -1,0 +1,3919 @@
+---
+title: "Econometric/ML Code"
+author: "Ryan Shakiba"
+date: "2026-03-14"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+## Bank Failure Prediction Code
+
+This file constructs the reduced WRDS Call Report panel, creates FDIC failure labels, estimates fixed-origin econometric and machine-learning models, and exports thesis tables and figures.
+
+
+```{r construct-reduced-panel}
+# =====================================================================
+# Reduced 25-variable WRDS Call Report panel
+# Sample: FFIEC 041 and 051 only
+# Period: 2001Q1 through 2024Q4
+# Key: rssd9001 + wrdsreportdate
+# Deduplication rule: latest rssdsubmissiondate within bank-quarter
+# =====================================================================
+
+library(data.table)
+
+# ---------------------------------------------------------------------
+# Directory paths
+# ---------------------------------------------------------------------
+
+base_dir <- "/Users/ryanshakiba/Desktop/Final Thesis/WRDS Variables/WRDS Downloads"
+out_dir  <- file.path(base_dir, "constructed_panel")
+
+if (!dir.exists(out_dir)) {
+  dir.create(out_dir, recursive = TRUE)
+}
+
+# ---------------------------------------------------------------------
+# Expected row count after 041/051 filtering and latest-submission dedupe
+# ---------------------------------------------------------------------
+
+expected_panel_rows <- 632764L
+
+# ---------------------------------------------------------------------
+# Core identifier and debug fields
+# ---------------------------------------------------------------------
+
+id_cols <- c(
+  "rssd9001",
+  "rssd9999",
+  "rssd9050",
+  "wrdsreportdate",
+  "rssdsubmissiondate",
+  "rssd9017",
+  "rssdfininstfilingtype"
+)
+
+key_cols <- c("rssd9001", "wrdsreportdate")
+
+# ---------------------------------------------------------------------
+# File definitions
+# ---------------------------------------------------------------------
+
+file_rcon1 <- file.path(base_dir, "RCON Series 1.csv")
+file_rcon2 <- file.path(base_dir, "RCON Series 2.csv")
+file_riad  <- file.path(base_dir, "RIAD.csv")
+file_rcoa  <- file.path(base_dir, "RCOA.csv")
+file_0081  <- file.path(base_dir, "RCON0081.csv")
+file_cash  <- file.path(base_dir, "RCON0010&RCON0071.csv")
+
+# ---------------------------------------------------------------------
+# Variable lists by source
+# ---------------------------------------------------------------------
+
+vars_rcon1 <- c(
+  "rcon3123",
+  "rcon1773",
+  "rcon1766",
+  "rcon1754",
+  "rconf158",
+  "rconf159",
+  "rconf161",
+  "rconf160"
+)
+
+vars_rcon2 <- c(
+  "rcon3368",
+  "rcon1460",
+  "rcon1480",
+  "rcon1415",
+  "rcon1797",
+  "rcon7204",
+  "rcon7206",
+  "rcon2122",
+  "rcon2170",
+  "rcon2365",
+  "rcond957",
+  "rcon2200",
+  "rcon3210",
+  "rcon7205"
+)
+
+vars_riad <- c(
+  "riad4340",
+  "riad4074",
+  "riad4073",
+  "riad4107",
+  "riad4093",
+  "riad4079"
+)
+
+vars_rcoa <- c(
+  "rcoa7204",
+  "rcoa7205",
+  "rcoa7206"
+)
+
+vars_0081 <- c("rcon0081")
+
+vars_cash <- c(
+  "rcon0010",
+  "rcon0071"
+)
+
+# ---------------------------------------------------------------------
+# Helper functions
+# ---------------------------------------------------------------------
+
+normalize_filing_type <- function(x) {
+  x <- as.character(x)
+  x <- trimws(x)
+  x <- sub("\\.0$", "", x)
+  x <- sub("^0+", "", x)
+  x[x == ""] <- NA_character_
+  x
+}
+
+safe_ratio <- function(num, den) {
+  fifelse(
+    is.na(num) | is.na(den) | den == 0,
+    NA_real_,
+    as.numeric(num) / as.numeric(den)
+  )
+}
+
+safe_log <- function(x) {
+  fifelse(
+    is.na(x) | x <= 0,
+    NA_real_,
+    log(as.numeric(x))
+  )
+}
+
+verify_unique_key <- function(dt, object_name) {
+  dup_count <- dt[, .N, by = .(rssd9001, wrdsreportdate)][N > 1, .N]
+  if (dup_count > 0) {
+    stop(sprintf("%s still contains duplicated bank-quarter keys after deduplication.", object_name))
+  }
+}
+
+read_and_prepare_file <- function(file_path, keep_vars, object_name) {
+
+  # Full read
+  dt <- fread(file_path, na.strings = c("", "NA", "NaN", "NULL"))
+
+  # Lower-case standardization
+  names(dt) <- tolower(names(dt))
+
+  # Required-column validation
+  required_cols <- unique(c(id_cols, keep_vars))
+  missing_cols <- setdiff(required_cols, names(dt))
+  if (length(missing_cols) > 0) {
+    stop(sprintf(
+      "%s is missing required columns: %s",
+      object_name,
+      paste(missing_cols, collapse = ", ")
+    ))
+  }
+
+  # Keep only required columns
+  dt <- dt[, ..required_cols]
+
+  # Date parsing
+  dt[, wrdsreportdate := as.IDate(wrdsreportdate)]
+  dt[, rssdsubmissiondate := as.POSIXct(rssdsubmissiondate, tz = "UTC")]
+
+  # Filing-type normalization
+  dt[, rssdfininstfilingtype := normalize_filing_type(rssdfininstfilingtype)]
+
+  # Mixed-form protection:
+  # 041/051 filtering must occur before deduplication
+  dt <- dt[rssdfininstfilingtype %in% c("41", "51")]
+
+  rows_after_form_filter <- nrow(dt)
+
+  # Latest-submission deduplication within bank-quarter
+  setorderv(dt, c("rssd9001", "wrdsreportdate", "rssdsubmissiondate"))
+  dt <- dt[, .SD[.N], by = .(rssd9001, wrdsreportdate)]
+
+  # Uniqueness verification
+  verify_unique_key(dt, object_name)
+
+  rows_after_dedupe <- nrow(dt)
+
+  # Expected-row verification
+  if (rows_after_dedupe != expected_panel_rows) {
+    stop(sprintf(
+      "%s has %s rows after deduplication; expected %s.",
+      object_name,
+      rows_after_dedupe,
+      expected_panel_rows
+    ))
+  }
+
+  audit_row <- data.table(
+    file_name = object_name,
+    rows_after_form_filter = rows_after_form_filter,
+    rows_after_dedupe = rows_after_dedupe
+  )
+
+  attr(dt, "audit_row") <- audit_row
+  dt
+}
+
+quarterize_ytd <- function(dt, ytd_var, out_var) {
+
+  # Lag construction within bank-year
+  lag_ytd_name <- paste0(ytd_var, "_lag")
+  lag_qtr_name <- paste0(ytd_var, "_lag_qtr")
+
+  dt[, (lag_ytd_name) := shift(get(ytd_var), type = "lag"), by = .(rssd9001, report_year)]
+  dt[, (lag_qtr_name) := shift(report_quarter, type = "lag"), by = .(rssd9001, report_year)]
+
+  # Quarterization rule:
+  # Q1 = Q1 YTD
+  # Q2 = Q2 YTD - Q1 YTD, only if Q1 exists
+  # Q3 = Q3 YTD - Q2 YTD, only if Q2 exists
+  # Q4 = Q4 YTD - Q3 YTD, only if Q3 exists
+  dt[, (out_var) := fifelse(
+    report_quarter == 1L,
+    as.numeric(get(ytd_var)),
+    fifelse(
+      !is.na(get(lag_ytd_name)) & !is.na(get(lag_qtr_name)) & get(lag_qtr_name) == report_quarter - 1L,
+      as.numeric(get(ytd_var)) - as.numeric(get(lag_ytd_name)),
+      NA_real_
+    )
+  )]
+
+  dt[, c(lag_ytd_name, lag_qtr_name) := NULL]
+}
+
+merge_one_to_one <- function(base_dt, add_dt, add_name) {
+  merged_dt <- merge(
+    base_dt,
+    add_dt,
+    by = key_cols,
+    all.x = TRUE,
+    all.y = FALSE,
+    sort = FALSE
+  )
+
+  if (nrow(merged_dt) != nrow(base_dt)) {
+    stop(sprintf(
+      "Merge with %s changed row count from %s to %s.",
+      add_name,
+      nrow(base_dt),
+      nrow(merged_dt)
+    ))
+  }
+
+  verify_unique_key(merged_dt, paste0("merged panel after ", add_name))
+  merged_dt
+}
+
+# ---------------------------------------------------------------------
+# Read and prepare all six files
+# ---------------------------------------------------------------------
+
+rcon1 <- read_and_prepare_file(file_rcon1, vars_rcon1, "RCON Series 1.csv")
+rcon2 <- read_and_prepare_file(file_rcon2, vars_rcon2, "RCON Series 2.csv")
+riad  <- read_and_prepare_file(file_riad,  vars_riad,  "RIAD.csv")
+rcoa  <- read_and_prepare_file(file_rcoa,  vars_rcoa,  "RCOA.csv")
+r0081 <- read_and_prepare_file(file_0081,  vars_0081,  "RCON0081.csv")
+cash  <- read_and_prepare_file(file_cash,  vars_cash,  "RCON0010&RCON0071.csv")
+
+# ---------------------------------------------------------------------
+# Consolidated row-count audit table
+# ---------------------------------------------------------------------
+
+row_audit <- rbindlist(list(
+  attr(rcon1, "audit_row"),
+  attr(rcon2, "audit_row"),
+  attr(riad,  "audit_row"),
+  attr(rcoa,  "audit_row"),
+  attr(r0081, "audit_row"),
+  attr(cash,  "audit_row")
+), use.names = TRUE)
+
+print(row_audit)
+
+# ---------------------------------------------------------------------
+# Base panel selection
+# RCON Series 2 serves as the master panel because it contains most
+# core balance-sheet variables used in the final construction.
+# ---------------------------------------------------------------------
+
+panel <- copy(rcon2)
+
+# ---------------------------------------------------------------------
+# Source-specific submission dates retained for audit purposes
+# ---------------------------------------------------------------------
+
+rcon1_merge <- rcon1[, .(
+  rssd9001,
+  wrdsreportdate,
+  rssdsubmissiondate_rcon1 = rssdsubmissiondate,
+  rcon3123,
+  rcon1773,
+  rcon1766,
+  rcon1754,
+  rconf158,
+  rconf159,
+  rconf161,
+  rconf160
+)]
+
+riad_merge <- riad[, .(
+  rssd9001,
+  wrdsreportdate,
+  rssdsubmissiondate_riad = rssdsubmissiondate,
+  riad4340,
+  riad4074,
+  riad4073,
+  riad4107,
+  riad4093,
+  riad4079
+)]
+
+rcoa_merge <- rcoa[, .(
+  rssd9001,
+  wrdsreportdate,
+  rssdsubmissiondate_rcoa = rssdsubmissiondate,
+  rcoa7204,
+  rcoa7205,
+  rcoa7206
+)]
+
+r0081_merge <- r0081[, .(
+  rssd9001,
+  wrdsreportdate,
+  rssdsubmissiondate_rcon0081 = rssdsubmissiondate,
+  rcon0081
+)]
+
+cash_merge <- cash[, .(
+  rssd9001,
+  wrdsreportdate,
+  rssdsubmissiondate_cash = rssdsubmissiondate,
+  rcon0010,
+  rcon0071
+)]
+
+# ---------------------------------------------------------------------
+# Merge all sources onto the master panel
+# ---------------------------------------------------------------------
+
+panel <- merge_one_to_one(panel, rcon1_merge, "RCON Series 1")
+panel <- merge_one_to_one(panel, riad_merge,  "RIAD")
+panel <- merge_one_to_one(panel, rcoa_merge,  "RCOA")
+panel <- merge_one_to_one(panel, r0081_merge, "RCON0081")
+panel <- merge_one_to_one(panel, cash_merge,  "RCON0010&RCON0071")
+
+if (nrow(panel) != expected_panel_rows) {
+  stop(sprintf(
+    "Merged panel has %s rows; expected %s.",
+    nrow(panel),
+    expected_panel_rows
+  ))
+}
+
+# ---------------------------------------------------------------------
+# Report-year and report-quarter fields
+# ---------------------------------------------------------------------
+
+panel[, report_year := as.integer(format(wrdsreportdate, "%Y"))]
+panel[, report_month := as.integer(format(wrdsreportdate, "%m"))]
+panel[, report_quarter := as.integer(report_month / 3L)]
+
+# ---------------------------------------------------------------------
+# Quarterize RIAD year-to-date variables
+# ---------------------------------------------------------------------
+
+setorderv(panel, c("rssd9001", "wrdsreportdate"))
+
+quarterize_ytd(panel, "riad4107", "riad4107_qtr")
+quarterize_ytd(panel, "riad4073", "riad4073_qtr")
+quarterize_ytd(panel, "riad4074", "riad4074_qtr")
+quarterize_ytd(panel, "riad4079", "riad4079_qtr")
+quarterize_ytd(panel, "riad4093", "riad4093_qtr")
+quarterize_ytd(panel, "riad4340", "riad4340_qtr")
+
+# ---------------------------------------------------------------------
+# Audit-level intermediate fields
+# ---------------------------------------------------------------------
+
+# Cash amount used in the final definition
+panel[, cash_u := rcon0081 + rcon0071]
+
+# Securities amount used in the final definition
+panel[, sec_u := rcon1754 + rcon1773]
+
+# CRE amount with year-aware construction
+panel[, cre_amt := fifelse(
+  report_year < 2008L,
+  rcon1415 + rcon1460 + rcon1480,
+  rconf158 + rconf159 + rcon1460 + rconf160 + rconf161
+)]
+
+# ---------------------------------------------------------------------
+# Final reduced 25 variables
+# ---------------------------------------------------------------------
+
+# 1. assets_u
+panel[, assets_u := as.numeric(rcon2170)]
+
+# 2. log_assets
+panel[, log_assets := safe_log(rcon2170)]
+
+# 3. loans_u
+panel[, loans_u := as.numeric(rcon2122)]
+
+# 4. deposits_u
+panel[, deposits_u := as.numeric(rcon2200)]
+
+# 5. equity_assets
+panel[, equity_assets := safe_ratio(rcon3210, rcon2170)]
+
+# 6. deposit_assets
+panel[, deposit_assets := safe_ratio(rcon2200, rcon2170)]
+
+# 7. brokered_amt
+panel[, brokered_amt := as.numeric(rcon2365)]
+
+# 8. brokered_assets
+panel[, brokered_assets := safe_ratio(rcon2365, rcon2170)]
+
+# 9. loans_deposits
+panel[, loans_deposits := safe_ratio(rcon2122, rcon2200)]
+
+# 10. cash_assets
+panel[, cash_assets := safe_ratio(cash_u, rcon2170)]
+
+# 11. sec_assets
+panel[, sec_assets := safe_ratio(sec_u, rcon2170)]
+
+# 12. cre_share
+panel[, cre_share := safe_ratio(cre_amt, rcon2122)]
+
+# 13. heloc_share
+panel[, heloc_share := safe_ratio(rcon1797, rcon2122)]
+
+# 14. ci_share
+panel[, ci_share := safe_ratio(rcon1766, rcon2122)]
+
+# 15. allowance_u
+panel[, allowance_u := as.numeric(rcon3123)]
+
+# 16. allowance_ratio
+panel[, allowance_ratio := safe_ratio(rcon3123, rcon2122)]
+
+# 17. interest_income_assets
+panel[, interest_income_assets := safe_ratio(riad4107_qtr, rcon3368)]
+
+# 18. interest_expense_assets
+panel[, interest_expense_assets := safe_ratio(riad4073_qtr, rcon3368)]
+
+# 19. net_interest_income_assets
+panel[, net_interest_income_assets := safe_ratio(riad4074_qtr, rcon3368)]
+
+# 20. noninterest_income_assets
+panel[, noninterest_income_assets := safe_ratio(riad4079_qtr, rcon3368)]
+
+# 21. noninterest_expense_assets
+panel[, noninterest_expense_assets := safe_ratio(riad4093_qtr, rcon3368)]
+
+# 22. net_income_assets
+panel[, net_income_assets := safe_ratio(riad4340_qtr, rcon3368)]
+
+# 23. tier1_ratio
+# Structural missingness may remain post-2020 for some observations.
+panel[, tier1_ratio := fcoalesce(as.numeric(rcon7206), as.numeric(rcoa7206))]
+
+# 24. total_cap_ratio
+# Structural missingness may remain post-2020 for some observations.
+panel[, total_cap_ratio := fcoalesce(as.numeric(rcon7205), as.numeric(rcoa7205))]
+
+# 25. leverage_ratio
+panel[, leverage_ratio := fcoalesce(as.numeric(rcon7204), as.numeric(rcoa7204))]
+
+# ---------------------------------------------------------------------
+# Final row-key verification
+# ---------------------------------------------------------------------
+
+verify_unique_key(panel, "final merged panel")
+
+# ---------------------------------------------------------------------
+# Simple missingness audit for the final 25 variables
+# ---------------------------------------------------------------------
+
+final_vars <- c(
+  "assets_u",
+  "log_assets",
+  "loans_u",
+  "deposits_u",
+  "equity_assets",
+  "deposit_assets",
+  "brokered_amt",
+  "brokered_assets",
+  "loans_deposits",
+  "cash_assets",
+  "sec_assets",
+  "cre_share",
+  "heloc_share",
+  "ci_share",
+  "allowance_u",
+  "allowance_ratio",
+  "interest_income_assets",
+  "interest_expense_assets",
+  "net_interest_income_assets",
+  "noninterest_income_assets",
+  "noninterest_expense_assets",
+  "net_income_assets",
+  "tier1_ratio",
+  "total_cap_ratio",
+  "leverage_ratio"
+)
+
+missing_audit <- rbindlist(lapply(final_vars, function(v) {
+  data.table(
+    variable = v,
+    missing_n = panel[is.na(get(v)), .N],
+    nonmissing_n = panel[!is.na(get(v)), .N]
+  )
+}))
+
+print(missing_audit)
+
+# ---------------------------------------------------------------------
+# Audit panel:
+# Includes identifiers, source-specific submission dates, raw fields,
+# quarterized flows, intermediate constructions, and final variables.
+# ---------------------------------------------------------------------
+
+audit_cols <- c(
+  id_cols,
+  "rssdsubmissiondate_rcon1",
+  "rssdsubmissiondate_riad",
+  "rssdsubmissiondate_rcoa",
+  "rssdsubmissiondate_rcon0081",
+  "rssdsubmissiondate_cash",
+  vars_rcon1,
+  vars_rcon2,
+  vars_riad,
+  vars_rcoa,
+  vars_0081,
+  vars_cash,
+  "report_year",
+  "report_month",
+  "report_quarter",
+  "riad4107_qtr",
+  "riad4073_qtr",
+  "riad4074_qtr",
+  "riad4079_qtr",
+  "riad4093_qtr",
+  "riad4340_qtr",
+  "cash_u",
+  "sec_u",
+  "cre_amt",
+  final_vars
+)
+
+audit_cols <- unique(audit_cols)
+audit_cols <- audit_cols[audit_cols %in% names(panel)]
+
+panel_audit <- panel[, ..audit_cols]
+
+# ---------------------------------------------------------------------
+# Final slim panel:
+# Includes identifiers/debug fields and the reduced 25 variables only.
+# ---------------------------------------------------------------------
+
+final_panel_cols <- c(
+  id_cols,
+  "report_year",
+  "report_quarter",
+  final_vars
+)
+
+final_panel <- panel[, ..final_panel_cols]
+
+# ---------------------------------------------------------------------
+# Save outputs
+# ---------------------------------------------------------------------
+
+fwrite(row_audit,      file.path(out_dir, "row_audit.csv"))
+fwrite(missing_audit,  file.path(out_dir, "missingness_audit_final25.csv"))
+saveRDS(panel_audit,   file.path(out_dir, "bank_panel_reduced25_audit.rds"))
+saveRDS(final_panel,   file.path(out_dir, "bank_panel_reduced25_final.rds"))
+fwrite(final_panel,    file.path(out_dir, "bank_panel_reduced25_final.csv"))
+
+# ---------------------------------------------------------------------
+# Console confirmation
+# ---------------------------------------------------------------------
+
+cat("\n")
+cat("Construction complete.\n")
+cat("Final panel rows:", nrow(final_panel), "\n")
+cat("Final panel columns:", ncol(final_panel), "\n")
+cat("Output directory:", out_dir, "\n")
+```
+
+```{r construct-failure-labels}
+# ---------------------------------------------------------------------
+# Real failure-label construction using full bank-certificate history
+# ---------------------------------------------------------------------
+
+library(data.table)
+
+failure_path <- "/Users/ryanshakiba/Desktop/Final Thesis/DataSets/FailedBanks.csv"
+
+if (!file.exists(failure_path)) {
+  stop("FailedBanks.csv not found in the specified folder.")
+}
+
+panel_labeled_real <- copy(final_panel)
+
+# ---------------------------------------------------------------------
+# Downstream-modeling bridge fields
+# ---------------------------------------------------------------------
+
+panel_labeled_real[, idrssd := rssd9001]
+panel_labeled_real[, rptdt := as.IDate(wrdsreportdate)]
+
+required_panel_cols <- c("idrssd", "rptdt", "rssd9050")
+missing_panel_cols <- setdiff(required_panel_cols, names(panel_labeled_real))
+if (length(missing_panel_cols) > 0L) {
+  stop(
+    paste(
+      "The real panel is missing required columns:",
+      paste(missing_panel_cols, collapse = ", ")
+    )
+  )
+}
+
+# ---------------------------------------------------------------------
+# Panel certificate preparation
+# ---------------------------------------------------------------------
+
+panel_labeled_real[, fdic_cert_raw := suppressWarnings(as.integer(rssd9050))]
+
+panel_labeled_real[, .(
+  rows = .N,
+  banks = uniqueN(idrssd),
+  banks_with_any_cert = uniqueN(idrssd[!is.na(fdic_cert_raw)])
+)]
+
+# Distinct bank-certificate history
+bank_cert_history <- unique(
+  panel_labeled_real[!is.na(fdic_cert_raw), .(idrssd, fdic_cert = fdic_cert_raw)]
+)
+
+# Bank-level panel span
+bank_span <- panel_labeled_real[, .(
+  first_rptdt = min(rptdt, na.rm = TRUE),
+  last_rptdt  = max(rptdt, na.rm = TRUE)
+), by = idrssd]
+
+# Diagnostic count for banks with multiple observed certificates
+bank_cert_counts <- bank_cert_history[, .(
+  n_panel_certs = uniqueN(fdic_cert)
+), by = idrssd]
+
+multi_cert_bank_n <- bank_cert_counts[n_panel_certs > 1L, .N]
+cat("Banks with more than one observed rssd9050 in panel:", multi_cert_bank_n, "\n")
+
+# ---------------------------------------------------------------------
+# FDIC failed-bank file preparation
+# ---------------------------------------------------------------------
+
+fail_dt <- fread(
+  failure_path,
+  encoding = "Latin-1",
+  na.strings = c("", "NA", "NULL")
+)
+
+clean_names <- function(x) {
+  x <- iconv(x, from = "latin1", to = "UTF-8")
+  x <- gsub("\u00A0", "", x, fixed = TRUE)
+  x <- trimws(x)
+  x <- tolower(x)
+  x <- gsub("[^a-z0-9]+", "_", x)
+  x <- gsub("^_|_$", "", x)
+  x
+}
+
+setnames(fail_dt, clean_names(names(fail_dt)))
+
+required_fail_cols <- c("cert", "closing_date", "bank_name", "city", "state")
+missing_fail_cols <- setdiff(required_fail_cols, names(fail_dt))
+if (length(missing_fail_cols) > 0L) {
+  stop(
+    paste(
+      "FailedBanks.csv is missing required columns:",
+      paste(missing_fail_cols, collapse = ", ")
+    )
+  )
+}
+
+fail_dt[, cert := suppressWarnings(as.integer(cert))]
+fail_dt[, closing_date := as.IDate(closing_date, format = "%d-%b-%y")]
+
+dup_fail_cert <- fail_dt[!is.na(cert), .N, by = cert][N > 1L]
+if (nrow(dup_fail_cert) > 0L) {
+  stop("FailedBanks.csv contains duplicated Cert values.")
+}
+
+fail_dt <- fail_dt[, .(
+  fdic_cert = cert,
+  failure_date = closing_date,
+  failed_bank_name = bank_name,
+  failed_bank_city = city,
+  failed_bank_state = state
+)]
+
+# ---------------------------------------------------------------------
+# Candidate failure matches from full bank-certificate history
+# ---------------------------------------------------------------------
+
+candidate_failures <- merge(
+  bank_cert_history,
+  fail_dt,
+  by = "fdic_cert",
+  all.x = FALSE,
+  all.y = FALSE,
+  sort = FALSE
+)
+
+candidate_failures <- merge(
+  candidate_failures,
+  bank_span,
+  by = "idrssd",
+  all.x = TRUE,
+  all.y = FALSE,
+  sort = FALSE
+)
+
+# Valid failure candidates should occur after the bank's last observed
+# pre-failure report date in the panel.
+candidate_failures[, days_after_last_rptdt := as.integer(failure_date - last_rptdt)]
+candidate_failures[, valid_post_panel_failure := !is.na(days_after_last_rptdt) & days_after_last_rptdt > 0L]
+
+# Keep only candidates that occur after the bank's last observed panel date.
+candidate_failures_valid <- candidate_failures[valid_post_panel_failure == TRUE]
+
+# If multiple certificate-based candidates remain for a bank, select the
+# nearest failure date after the bank's final observed panel quarter.
+setorder(candidate_failures_valid, idrssd, days_after_last_rptdt, failure_date, fdic_cert)
+
+bank_failure_match <- candidate_failures_valid[, .SD[1L], by = idrssd]
+
+# Diagnostics for ambiguous banks before collapse
+ambiguous_candidate_banks <- candidate_failures_valid[, .N, by = idrssd][N > 1L, .N]
+cat("Banks with multiple valid failure candidates:", ambiguous_candidate_banks, "\n")
+
+# Diagnostics for unusually long gaps between panel end and matched failure
+long_gap_banks <- bank_failure_match[days_after_last_rptdt > 370L, .N]
+cat("Matched failed banks with gap > 370 days from last panel date to failure date:", long_gap_banks, "\n")
+
+# ---------------------------------------------------------------------
+# Merge bank-level matched failure back onto the panel
+# ---------------------------------------------------------------------
+
+panel_labeled_real <- merge(
+  panel_labeled_real,
+  bank_failure_match[, .(
+    idrssd,
+    matched_fdic_cert = fdic_cert,
+    failure_date,
+    failed_bank_name,
+    failed_bank_city,
+    failed_bank_state,
+    days_after_last_rptdt
+  )],
+  by = "idrssd",
+  all.x = TRUE,
+  sort = FALSE
+)
+
+# ---------------------------------------------------------------------
+# Keep only quarters strictly before the actual failure date
+# ---------------------------------------------------------------------
+
+panel_labeled_real <- panel_labeled_real[
+  is.na(failure_date) | rptdt < failure_date
+]
+
+setorder(panel_labeled_real, idrssd, rptdt)
+
+# Recompute within-bank row positions after any post-failure trimming
+panel_labeled_real[, row_in_bank := seq_len(.N), by = idrssd]
+panel_labeled_real[, bank_n := .N, by = idrssd]
+
+# ---------------------------------------------------------------------
+# Quarter-index helper
+# ---------------------------------------------------------------------
+
+quarter_index_from_date <- function(d) {
+  out <- rep(NA_integer_, length(d))
+  keep <- !is.na(d)
+
+  if (any(keep)) {
+    yr <- as.integer(format(d[keep], "%Y"))
+    mo <- as.integer(format(d[keep], "%m"))
+    qtr <- ((mo - 1L) %/% 3L) + 1L
+    out[keep] <- yr * 4L + qtr
+  }
+
+  out
+}
+
+panel_labeled_real[, report_q_index := quarter_index_from_date(rptdt)]
+panel_labeled_real[, failure_q_index := quarter_index_from_date(failure_date)]
+
+# ---------------------------------------------------------------------
+# Failure timing and forward-horizon labels
+# ---------------------------------------------------------------------
+
+panel_labeled_real[, quarters_to_failure := fifelse(
+  is.na(failure_q_index),
+  NA_integer_,
+  failure_q_index - report_q_index
+)]
+
+# The event row is the last retained pre-failure quarter for matched failed banks.
+panel_labeled_real[, failure_event := as.integer(!is.na(failure_date) & row_in_bank == bank_n)]
+
+# Number of observed future quarters remaining in the panel
+panel_labeled_real[, observed_future_q := bank_n - row_in_bank]
+
+panel_labeled_real[, failure_4q := fifelse(
+  !is.na(quarters_to_failure) & quarters_to_failure >= 1L & quarters_to_failure <= 4L,
+  1L,
+  fifelse(
+    !is.na(quarters_to_failure) & quarters_to_failure >= 5L,
+    0L,
+    fifelse(
+      is.na(quarters_to_failure) & observed_future_q >= 4L,
+      0L,
+      NA_integer_
+    )
+  )
+)]
+
+panel_labeled_real[, failure_8q := fifelse(
+  !is.na(quarters_to_failure) & quarters_to_failure >= 1L & quarters_to_failure <= 8L,
+  1L,
+  fifelse(
+    !is.na(quarters_to_failure) & quarters_to_failure >= 9L,
+    0L,
+    fifelse(
+      is.na(quarters_to_failure) & observed_future_q >= 8L,
+      0L,
+      NA_integer_
+    )
+  )
+)]
+
+setorder(panel_labeled_real, idrssd, rptdt)
+
+# ---------------------------------------------------------------------
+# Diagnostics
+# ---------------------------------------------------------------------
+
+label_summary <- panel_labeled_real[, .(
+  rows = .N,
+  banks = uniqueN(idrssd),
+  banks_with_any_cert = uniqueN(idrssd[!is.na(fdic_cert_raw)]),
+  failed_banks_matched = uniqueN(idrssd[!is.na(failure_date)]),
+  event_rows = sum(failure_event, na.rm = TRUE),
+  failure_4q_rate = mean(failure_4q, na.rm = TRUE),
+  failure_8q_rate = mean(failure_8q, na.rm = TRUE)
+)]
+
+print(label_summary)
+
+matched_fail_certs <- unique(bank_failure_match$fdic_cert)
+unmatched_failures <- fail_dt[!is.na(fdic_cert) & !(fdic_cert %in% matched_fail_certs)]
+
+cat("Failed-bank rows in source file:", nrow(fail_dt), "\n")
+cat("Unique failed Cert values in source file:", uniqueN(fail_dt$fdic_cert), "\n")
+cat("Unique failed Cert values matched into panel:", uniqueN(matched_fail_certs), "\n")
+cat("Unmatched failed-bank rows:", nrow(unmatched_failures), "\n")
+```
+
+
+
+```{r prepare-model-data}
+predictor_vars_25 <- c(
+  "assets_u",
+  "log_assets",
+  "loans_u",
+  "deposits_u",
+  "equity_assets",
+  "deposit_assets",
+  "brokered_amt",
+  "brokered_assets",
+  "loans_deposits",
+  "cash_assets",
+  "sec_assets",
+  "cre_share",
+  "heloc_share",
+  "ci_share",
+  "allowance_u",
+  "allowance_ratio",
+  "interest_income_assets",
+  "interest_expense_assets",
+  "net_interest_income_assets",
+  "noninterest_income_assets",
+  "noninterest_expense_assets",
+  "net_income_assets",
+  "tier1_ratio",
+  "total_cap_ratio",
+  "leverage_ratio"
+)
+
+predictor_vars_23 <- predictor_vars_25[
+  !predictor_vars_25 %in% c("tier1_ratio", "total_cap_ratio")
+]
+
+build_model_data_and_splits <- function(
+  panel_labeled,
+  predictor_vars,
+  target = "failure_4q",
+  first_test_year = 2011L,
+  last_test_year = 2023L
+) {
+  stopifnot(is.data.table(panel_labeled))
+
+  if (!(target %in% c("failure_4q", "failure_8q"))) {
+    stop("target must be either 'failure_4q' or 'failure_8q'")
+  }
+
+  predictor_vars <- unique(predictor_vars)
+  if (length(predictor_vars) == 0L) {
+    stop("predictor_vars must contain at least one variable")
+  }
+
+  required_cols <- c("idrssd", "rptdt", target, predictor_vars)
+  missing_cols <- setdiff(required_cols, names(panel_labeled))
+  if (length(missing_cols) > 0L) {
+    stop(paste("Missing required columns:", paste(missing_cols, collapse = ", ")))
+  }
+
+  dt <- copy(panel_labeled)
+  setorder(dt, idrssd, rptdt)
+
+  dt[, year := as.integer(format(rptdt, "%Y"))]
+  dt[, quarter := ((as.integer(format(rptdt, "%m")) - 1L) %/% 3L) + 1L]
+
+  model_dt <- dt[!is.na(get(target))]
+
+  complete_idx <- complete.cases(model_dt[, ..predictor_vars])
+  model_dt <- model_dt[complete_idx]
+
+  model_dt[, target_y := as.integer(get(target))]
+
+  setcolorder(
+    model_dt,
+    c(
+      "idrssd", "rptdt", "year", "quarter", "target_y", target, predictor_vars,
+      setdiff(names(model_dt), c("idrssd", "rptdt", "year", "quarter", "target_y", target, predictor_vars))
+    )
+  )
+
+  available_years <- sort(unique(model_dt$year))
+
+  if (!(first_test_year %in% available_years)) {
+    stop("first_test_year is not present in the model-ready data")
+  }
+
+  if (!(last_test_year %in% available_years)) {
+    stop("last_test_year is not present in the model-ready data")
+  }
+
+  if (first_test_year <= min(available_years)) {
+    stop("first_test_year must be later than the first sample year")
+  }
+
+  if (last_test_year < first_test_year) {
+    stop("last_test_year must be greater than or equal to first_test_year")
+  }
+
+  train_idx <- model_dt$year < first_test_year
+  test_idx <- model_dt$year >= first_test_year & model_dt$year <= last_test_year
+
+  train_n <- sum(train_idx)
+  test_n <- sum(test_idx)
+
+  if (train_n == 0L) {
+    stop("No training observations in the requested fixed-origin design")
+  }
+
+  if (test_n == 0L) {
+    stop("No test observations in the requested fixed-origin design")
+  }
+
+  train_pos <- sum(model_dt$target_y[train_idx] == 1L)
+  test_pos <- sum(model_dt$target_y[test_idx] == 1L)
+
+  split_name <- paste0("test_", first_test_year, "_to_", last_test_year)
+
+  split_list <- list()
+  split_list[[split_name]] <- list(
+    split_name = split_name,
+    first_test_year = first_test_year,
+    last_test_year = last_test_year,
+    train_index = which(train_idx),
+    test_index = which(test_idx),
+    train_start = min(model_dt$rptdt[train_idx]),
+    train_end = max(model_dt$rptdt[train_idx]),
+    test_start = min(model_dt$rptdt[test_idx]),
+    test_end = max(model_dt$rptdt[test_idx])
+  )
+
+  split_summary <- data.table(
+    split_name = split_name,
+    first_test_year = first_test_year,
+    last_test_year = last_test_year,
+    train_rows = train_n,
+    test_rows = test_n,
+    train_event_rate = round(mean(model_dt$target_y[train_idx]), 6),
+    test_event_rate = round(mean(model_dt$target_y[test_idx]), 6),
+    train_events = train_pos,
+    test_events = test_pos,
+    train_start = min(model_dt$rptdt[train_idx]),
+    train_end = max(model_dt$rptdt[train_idx]),
+    test_start = min(model_dt$rptdt[test_idx]),
+    test_end = max(model_dt$rptdt[test_idx])
+  )
+
+  out <- list(
+    data = model_dt,
+    predictors = predictor_vars,
+    target = target,
+    splits = split_list,
+    split_summary = split_summary
+  )
+
+  out
+}
+
+model_setup_4q_25_to_2019 <- build_model_data_and_splits(
+  panel_labeled = panel_labeled_real,
+  predictor_vars = predictor_vars_25,
+  target = "failure_4q",
+  first_test_year = 2011L,
+  last_test_year = 2019L
+)
+
+model_setup_4q_23_to_2023 <- build_model_data_and_splits(
+  panel_labeled = panel_labeled_real,
+  predictor_vars = predictor_vars_23,
+  target = "failure_4q",
+  first_test_year = 2011L,
+  last_test_year = 2023L
+)
+
+# Backward-compatible alias is retained for the later machine-learning section.
+model_setup_4q <- model_setup_4q_25_to_2019
+
+model_setup_4q_25_to_2019$split_summary
+model_setup_4q_23_to_2023$split_summary
+```
+
+
+```{r fit-econometric-models}
+# Package availability is checked explicitly so that failures occur early.
+if (!requireNamespace("glmnet", quietly = TRUE)) {
+  stop("Package 'glmnet' is required. Install it with install.packages('glmnet').")
+}
+
+# Training-set moments are used to standardize predictors for penalized models.
+# The same transformation is then applied to each test set to prevent look-ahead bias.
+prepare_train_test_matrices <- function(model_setup, split_name) {
+  if (!(split_name %in% names(model_setup$splits))) {
+    stop("Requested split_name is not present in model_setup$splits")
+  }
+
+  predictors <- model_setup$predictors
+  dt <- model_setup$data
+  split_obj <- model_setup$splits[[split_name]]
+
+  train_dt <- copy(dt[split_obj$train_index])
+  test_dt <- copy(dt[split_obj$test_index])
+
+  x_train_raw <- as.matrix(train_dt[, ..predictors])
+  x_test_raw <- as.matrix(test_dt[, ..predictors])
+
+  train_means <- colMeans(x_train_raw)
+  train_sds <- apply(x_train_raw, 2, sd)
+  train_sds[is.na(train_sds) | train_sds == 0] <- 1
+
+  x_train_std <- scale(x_train_raw, center = train_means, scale = train_sds)
+  x_test_std <- scale(x_test_raw, center = train_means, scale = train_sds)
+
+  y_train <- train_dt$target_y
+  y_test <- test_dt$target_y
+
+  list(
+    train_dt = train_dt,
+    test_dt = test_dt,
+    x_train_std = x_train_std,
+    x_test_std = x_test_std,
+    y_train = y_train,
+    y_test = y_test,
+    predictors = predictors,
+    split_obj = split_obj
+  )
+}
+
+# Binary-probability metrics are computed in one location so that all models
+# are evaluated with identical definitions.
+compute_binary_metrics <- function(y, p_hat, top_frac = 0.0025) {
+  if (length(y) != length(p_hat)) {
+    stop("y and p_hat must have the same length")
+  }
+
+  y <- as.integer(y)
+  p_hat <- as.numeric(p_hat)
+
+  keep_idx <- !(is.na(y) | is.na(p_hat))
+  y <- y[keep_idx]
+  p_hat <- p_hat[keep_idx]
+
+  n <- length(y)
+  n_pos <- sum(y == 1L)
+  n_neg <- sum(y == 0L)
+
+  if (n == 0L || n_pos == 0L || n_neg == 0L) {
+    return(data.table(
+      n = n,
+      positives = n_pos,
+      negatives = n_neg,
+      prevalence = if (n == 0L) NA_real_ else mean(y),
+      roc_auc = NA_real_,
+      pr_auc = NA_real_,
+      brier = NA_real_,
+      top_0.25percent_capture = NA_real_,
+      top_0.25percent_precision = NA_real_,
+      top_0.25percent_threshold = NA_real_,
+      sensitivity_top_0.25percent = NA_real_,
+      specificity_top_0.25percent = NA_real_
+    ))
+  }
+
+  eps <- 1e-15
+  p_hat <- pmin(pmax(p_hat, eps), 1 - eps)
+
+  score_ranks <- rank(p_hat, ties.method = "average")
+  roc_auc <- (
+    sum(score_ranks[y == 1L]) - n_pos * (n_pos + 1) / 2
+  ) / (n_pos * n_neg)
+
+  ord <- order(-p_hat, seq_along(p_hat))
+  y_ord <- y[ord]
+
+  tp_cum <- cumsum(y_ord == 1L)
+  recall <- tp_cum / n_pos
+  precision <- tp_cum / seq_along(y_ord)
+
+  recall_ext <- c(0, recall)
+  precision_ext <- c(1, precision)
+
+  pr_auc <- sum((recall_ext[-1] - recall_ext[-length(recall_ext)]) * precision_ext[-1])
+  brier <- mean((p_hat - y)^2)
+
+  top_n <- max(1L, ceiling(top_frac * n))
+  top_idx <- ord[seq_len(top_n)]
+
+  top_0.25percent_capture <- sum(y[top_idx] == 1L) / n_pos
+  top_0.25percent_precision <- mean(y[top_idx] == 1L)
+  top_0.25percent_threshold <- min(p_hat[top_idx])
+
+  y_pred_top <- as.integer(p_hat >= top_0.25percent_threshold)
+
+  tp <- sum(y_pred_top == 1L & y == 1L)
+  tn <- sum(y_pred_top == 0L & y == 0L)
+  fp <- sum(y_pred_top == 1L & y == 0L)
+  fn <- sum(y_pred_top == 0L & y == 1L)
+
+  sensitivity_top_0.25percent <- tp / (tp + fn)
+  specificity_top_0.25percent <- tn / (tn + fp)
+
+  data.table(
+    n = n,
+    positives = n_pos,
+    negatives = n_neg,
+    prevalence = round(mean(y), 6),
+    roc_auc = round(roc_auc, 6),
+    pr_auc = round(pr_auc, 6),
+    brier = round(brier, 6),
+    top_0.25percent_capture = round(top_0.25percent_capture, 6),
+    top_0.25percent_precision = round(top_0.25percent_precision, 6),
+    top_0.25percent_threshold = round(top_0.25percent_threshold, 6),
+    sensitivity_top_0.25percent = round(sensitivity_top_0.25percent, 6),
+    specificity_top_0.25percent = round(specificity_top_0.25percent, 6)
+  )
+}
+
+# Prediction tables are reshaped to long form so that all probability columns
+# can be scored in a unified and comparable format.
+score_prediction_table <- function(pred_dt, top_frac = 0.0025) {
+  prob_cols <- grep("^p_", names(pred_dt), value = TRUE)
+
+  if (length(prob_cols) == 0L) {
+    stop("No probability columns found. Expected columns beginning with 'p_'.")
+  }
+
+  pred_long <- melt(
+    pred_dt,
+    id.vars = c("split_name", "sample", "idrssd", "rptdt", "year", "quarter", "target_y"),
+    measure.vars = prob_cols,
+    variable.name = "model",
+    value.name = "p_hat"
+  )
+
+  pred_long[, model := sub("^p_", "", model)]
+
+  metrics_dt <- pred_long[
+    ,
+    compute_binary_metrics(y = target_y, p_hat = p_hat, top_frac = top_frac),
+    by = .(split_name, sample, model)
+  ]
+
+  setorder(metrics_dt, split_name, sample, model)
+  metrics_dt[]
+}
+
+# A lighter rolling split fitter is used for the main benchmark.
+fit_logit_ridge_split_light <- function(
+  model_setup,
+  split_name,
+  cv_nfolds = 3L,
+  glm_maxit = 50L,
+  nlambda = 40L,
+  glmnet_maxit = 50000L
+) {
+  prep <- prepare_train_test_matrices(
+    model_setup = model_setup,
+    split_name = split_name
+  )
+
+  train_events <- sum(prep$y_train == 1L, na.rm = TRUE)
+  test_events <- sum(prep$y_test == 1L, na.rm = TRUE)
+
+  if (train_events < 10L) {
+    stop("Training window contains too few positive events for stable estimation")
+  }
+
+  cv_nfolds_use <- min(as.integer(cv_nfolds), as.integer(train_events))
+  cv_nfolds_use <- max(cv_nfolds_use, 3L)
+
+  train_glm_dt <- copy(prep$train_dt)
+  test_glm_dt <- copy(prep$test_dt)
+
+  glm_formula <- as.formula(
+    paste("target_y ~", paste(prep$predictors, collapse = " + "))
+  )
+
+  logit_warning_messages <- character()
+  ridge_warning_messages <- character()
+  lasso_warning_messages <- character()
+
+  logit_elapsed <- system.time(
+    logit_fit <- withCallingHandlers(
+      stats::glm(
+        formula = glm_formula,
+        data = train_glm_dt,
+        family = stats::binomial(link = "logit"),
+        control = stats::glm.control(maxit = glm_maxit)
+      ),
+      warning = function(w) {
+        logit_warning_messages <<- c(logit_warning_messages, conditionMessage(w))
+        invokeRestart("muffleWarning")
+      }
+    )
+  )
+
+  ridge_elapsed <- system.time(
+    ridge_cv <- withCallingHandlers(
+      glmnet::cv.glmnet(
+        x = prep$x_train_std,
+        y = prep$y_train,
+        family = "binomial",
+        alpha = 0,
+        nfolds = cv_nfolds_use,
+        nlambda = nlambda,
+        maxit = glmnet_maxit,
+        type.measure = "deviance",
+        standardize = FALSE,
+        trace.it = 0
+      ),
+      warning = function(w) {
+        ridge_warning_messages <<- c(ridge_warning_messages, conditionMessage(w))
+        invokeRestart("muffleWarning")
+      }
+    )
+  )
+
+  lasso_elapsed <- system.time(
+    lasso_cv <- withCallingHandlers(
+      glmnet::cv.glmnet(
+        x = prep$x_train_std,
+        y = prep$y_train,
+        family = "binomial",
+        alpha = 1,
+        nfolds = cv_nfolds_use,
+        nlambda = nlambda,
+        maxit = glmnet_maxit,
+        type.measure = "deviance",
+        standardize = FALSE,
+        trace.it = 0
+      ),
+      warning = function(w) {
+        lasso_warning_messages <<- c(lasso_warning_messages, conditionMessage(w))
+        invokeRestart("muffleWarning")
+      }
+    )
+  )
+
+  p_train_logit <- as.numeric(stats::predict(
+    logit_fit,
+    newdata = train_glm_dt,
+    type = "response"
+  ))
+
+  p_test_logit <- as.numeric(stats::predict(
+    logit_fit,
+    newdata = test_glm_dt,
+    type = "response"
+  ))
+
+  p_train_ridge <- as.numeric(stats::predict(
+    ridge_cv,
+    newx = prep$x_train_std,
+    s = "lambda.min",
+    type = "response"
+  ))
+
+  p_test_ridge <- as.numeric(stats::predict(
+    ridge_cv,
+    newx = prep$x_test_std,
+    s = "lambda.min",
+    type = "response"
+  ))
+
+  p_train_lasso <- as.numeric(stats::predict(
+    lasso_cv,
+    newx = prep$x_train_std,
+    s = "lambda.min",
+    type = "response"
+  ))
+
+  p_test_lasso <- as.numeric(stats::predict(
+    lasso_cv,
+    newx = prep$x_test_std,
+    s = "lambda.min",
+    type = "response"
+  ))
+
+  lasso_nonzero_min <- sum(as.matrix(stats::coef(lasso_cv, s = "lambda.min")) != 0) - 1L
+  lasso_nonzero_1se <- sum(as.matrix(stats::coef(lasso_cv, s = "lambda.1se")) != 0) - 1L
+
+  first_test_year_value <- if (!is.null(prep$split_obj$first_test_year)) {
+    prep$split_obj$first_test_year
+  } else {
+    prep$split_obj$test_year
+  }
+
+  last_test_year_value <- if (!is.null(prep$split_obj$last_test_year)) {
+    prep$split_obj$last_test_year
+  } else {
+    prep$split_obj$test_year
+  }
+
+  train_pred_dt <- data.table(
+    split_name = split_name,
+    sample = "train",
+    idrssd = prep$train_dt$idrssd,
+    rptdt = prep$train_dt$rptdt,
+    year = prep$train_dt$year,
+    quarter = prep$train_dt$quarter,
+    target_y = prep$y_train,
+    p_logit = p_train_logit,
+    p_ridge = p_train_ridge,
+    p_lasso = p_train_lasso
+  )
+
+  test_pred_dt <- data.table(
+    split_name = split_name,
+    sample = "test",
+    idrssd = prep$test_dt$idrssd,
+    rptdt = prep$test_dt$rptdt,
+    year = prep$test_dt$year,
+    quarter = prep$test_dt$quarter,
+    target_y = prep$y_test,
+    p_logit = p_test_logit,
+    p_ridge = p_test_ridge,
+    p_lasso = p_test_lasso
+  )
+
+  pred_dt <- rbindlist(list(train_pred_dt, test_pred_dt), use.names = TRUE)
+
+  model_summary <- data.table(
+    split_name = split_name,
+    first_test_year = first_test_year_value,
+    last_test_year = last_test_year_value,
+    train_rows = nrow(prep$train_dt),
+    test_rows = nrow(prep$test_dt),
+    train_events = train_events,
+    test_events = test_events,
+    cv_nfolds = cv_nfolds_use,
+    nlambda = as.integer(nlambda),
+    logit_elapsed_seconds = as.numeric(logit_elapsed["elapsed"]),
+    ridge_elapsed_seconds = as.numeric(ridge_elapsed["elapsed"]),
+    lasso_elapsed_seconds = as.numeric(lasso_elapsed["elapsed"]),
+    ridge_lambda_min = ridge_cv$lambda.min,
+    ridge_lambda_1se = ridge_cv$lambda.1se,
+    lasso_lambda_min = lasso_cv$lambda.min,
+    lasso_lambda_1se = lasso_cv$lambda.1se,
+    lasso_nonzero_min = lasso_nonzero_min,
+    lasso_nonzero_1se = lasso_nonzero_1se,
+    logit_warning_count = length(unique(logit_warning_messages)),
+    ridge_warning_count = length(unique(ridge_warning_messages)),
+    lasso_warning_count = length(unique(lasso_warning_messages))
+  )
+
+  list(
+    split_name = split_name,
+    model_summary = model_summary,
+    pred_dt = pred_dt,
+    logit_warnings = unique(logit_warning_messages),
+    ridge_warnings = unique(ridge_warning_messages),
+    lasso_warnings = unique(lasso_warning_messages)
+  )
+}
+
+fit_all_logit_ridge_splits_light <- function(
+  model_setup,
+  cv_nfolds = 3L,
+  glm_maxit = 50L,
+  top_frac = 0.0025,
+  nlambda = 40L,
+  glmnet_maxit = 50000L
+) {
+  split_names <- names(model_setup$splits)
+
+  if (length(split_names) == 0L) {
+    stop("No splits found in model_setup$splits")
+  }
+
+  fit_summary_list <- vector("list", length(split_names))
+  metrics_list <- vector("list", length(split_names))
+
+  names(fit_summary_list) <- split_names
+  names(metrics_list) <- split_names
+
+  for (i in seq_along(split_names)) {
+    split_name <- split_names[i]
+
+    message(sprintf("Running split %d of %d: %s", i, length(split_names), split_name))
+
+    fit_obj <- fit_logit_ridge_split_light(
+      model_setup = model_setup,
+      split_name = split_name,
+      cv_nfolds = cv_nfolds,
+      glm_maxit = glm_maxit,
+      nlambda = nlambda,
+      glmnet_maxit = glmnet_maxit
+    )
+
+    metrics_dt <- score_prediction_table(
+      pred_dt = fit_obj$pred_dt,
+      top_frac = top_frac
+    )
+
+    fit_summary_list[[split_name]] <- fit_obj$model_summary
+    metrics_list[[split_name]] <- metrics_dt
+  }
+
+  fit_summary_dt <- rbindlist(fit_summary_list, use.names = TRUE, fill = TRUE)
+  metrics_dt <- rbindlist(metrics_list, use.names = TRUE, fill = TRUE)
+
+  avg_test_metrics <- metrics_dt[
+    sample == "test",
+    .(
+      mean_roc_auc = round(mean(roc_auc, na.rm = TRUE), 6),
+      mean_pr_auc = round(mean(pr_auc, na.rm = TRUE), 6),
+      mean_brier = round(mean(brier, na.rm = TRUE), 6),
+      mean_top_0.25percent_capture = round(mean(top_0.25percent_capture, na.rm = TRUE), 6),
+      median_roc_auc = round(stats::median(roc_auc, na.rm = TRUE), 6),
+      median_pr_auc = round(stats::median(pr_auc, na.rm = TRUE), 6),
+      median_brier = round(stats::median(brier, na.rm = TRUE), 6),
+      median_top_0.25percent_capture = round(stats::median(top_0.25percent_capture, na.rm = TRUE), 6),
+      n_test_splits = .N
+    ),
+    by = model
+  ][order(-mean_pr_auc, -mean_roc_auc)]
+
+  yearly_test_metrics <- metrics_dt[
+    sample == "test",
+    .(
+      split_name,
+      model,
+      n,
+      positives,
+      negatives,
+      prevalence,
+      roc_auc,
+      pr_auc,
+      brier,
+      top_0.25percent_capture,
+      top_0.25percent_precision,
+      top_0.25percent_threshold,
+      sensitivity_top_0.25percent,
+      specificity_top_0.25percent
+    )
+  ][order(split_name, model)]
+
+  list(
+    fit_summary = fit_summary_dt,
+    metrics = metrics_dt,
+    avg_test_metrics = avg_test_metrics,
+    yearly_test_metrics = yearly_test_metrics
+  )
+}
+
+run_econ_spec <- function(
+  model_setup,
+  spec_name,
+  cv_nfolds = 3L,
+  glm_maxit = 50L,
+  top_frac = 0.0025,
+  nlambda = 40L,
+  glmnet_maxit = 50000L
+) {
+  fit_results <- fit_all_logit_ridge_splits_light(
+    model_setup = model_setup,
+    cv_nfolds = cv_nfolds,
+    glm_maxit = glm_maxit,
+    top_frac = top_frac,
+    nlambda = nlambda,
+    glmnet_maxit = glmnet_maxit
+  )
+
+  split_summary <- copy(model_setup$split_summary)
+  split_summary[, spec_name := spec_name]
+  setcolorder(split_summary, c("spec_name", setdiff(names(split_summary), "spec_name")))
+
+  fit_summary <- copy(fit_results$fit_summary)
+  fit_summary[, spec_name := spec_name]
+  setcolorder(fit_summary, c("spec_name", setdiff(names(fit_summary), "spec_name")))
+
+  metrics <- copy(fit_results$metrics)
+  metrics[, spec_name := spec_name]
+  setcolorder(metrics, c("spec_name", setdiff(names(metrics), "spec_name")))
+
+  avg_test_metrics <- copy(fit_results$avg_test_metrics)
+  avg_test_metrics[, spec_name := spec_name]
+  setcolorder(avg_test_metrics, c("spec_name", setdiff(names(avg_test_metrics), "spec_name")))
+
+  yearly_test_metrics <- copy(fit_results$yearly_test_metrics)
+  yearly_test_metrics[, spec_name := spec_name]
+  setcolorder(yearly_test_metrics, c("spec_name", setdiff(names(yearly_test_metrics), "spec_name")))
+
+  list(
+    spec_name = spec_name,
+    model_setup = model_setup,
+    split_summary = split_summary,
+    fit_summary = fit_summary,
+    metrics = metrics,
+    avg_test_metrics = avg_test_metrics,
+    yearly_test_metrics = yearly_test_metrics
+  )
+}
+
+combine_econ_spec_results <- function(results_list) {
+  split_summary_all <- rbindlist(
+    lapply(results_list, function(x) x$split_summary),
+    use.names = TRUE,
+    fill = TRUE
+  )
+
+  fit_summary_all <- rbindlist(
+    lapply(results_list, function(x) x$fit_summary),
+    use.names = TRUE,
+    fill = TRUE
+  )
+
+  metrics_all <- rbindlist(
+    lapply(results_list, function(x) x$metrics),
+    use.names = TRUE,
+    fill = TRUE
+  )
+
+  avg_test_metrics_all <- rbindlist(
+    lapply(results_list, function(x) x$avg_test_metrics),
+    use.names = TRUE,
+    fill = TRUE
+  )[order(spec_name, -mean_pr_auc, -mean_roc_auc)]
+
+  yearly_test_metrics_all <- rbindlist(
+    lapply(results_list, function(x) x$yearly_test_metrics),
+    use.names = TRUE,
+    fill = TRUE
+  )[order(spec_name, split_name, model)]
+
+  list(
+    results_by_spec = results_list,
+    split_summary_all = split_summary_all,
+    fit_summary_all = fit_summary_all,
+    metrics_all = metrics_all,
+    avg_test_metrics_all = avg_test_metrics_all,
+    yearly_test_metrics_all = yearly_test_metrics_all
+  )
+}
+
+results_4q_25_to_2019 <- run_econ_spec(
+  model_setup = model_setup_4q_25_to_2019,
+  spec_name = "4q_25_to_2019",
+  cv_nfolds = 3L,
+  glm_maxit = 50L,
+  top_frac = 0.0025,
+  nlambda = 40L,
+  glmnet_maxit = 50000L
+)
+
+results_4q_23_to_2023 <- run_econ_spec(
+  model_setup = model_setup_4q_23_to_2023,
+  spec_name = "4q_23_to_2023",
+  cv_nfolds = 3L,
+  glm_maxit = 50L,
+  top_frac = 0.0025,
+  nlambda = 40L,
+  glmnet_maxit = 50000L
+)
+
+results_econ_all <- combine_econ_spec_results(list(
+  `4q_25_to_2019` = results_4q_25_to_2019,
+  `4q_23_to_2023` = results_4q_23_to_2023
+))
+
+# Optional inspection tables:
+# results_econ_all$split_summary_all
+# results_econ_all$fit_summary_all
+# results_econ_all$avg_test_metrics_all
+# results_econ_all$yearly_test_metrics_all
+```
+TESTING:
+
+```{r save-econometric-results}
+saveRDS(results_econ_all, "results_econ_all_fixed_origin.rds")
+saveRDS(results_4q_25_to_2019, "results_4q_25_to_2019.rds")
+saveRDS(results_4q_23_to_2023, "results_4q_23_to_2023.rds")
+```
+
+
+```{r define-ml-helpers}
+# Required package names for the machine-learning extension
+required_packages <- c("dplyr", "purrr", "tibble", "pROC", "PRROC", "ranger", "xgboost")
+
+# Package availability check
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+# Execution halt if any required package is unavailable
+if (length(missing_packages) > 0) {
+  stop(
+    paste0(
+      "Install the following packages before running this chunk: ",
+      paste(missing_packages, collapse = ", ")
+    )
+  )
+}
+
+# Package loading
+library(dplyr)
+library(purrr)
+library(tibble)
+
+# Helper function for extracting the first non-null object from a candidate list
+first_non_null <- function(...) {
+  candidates <- list(...)
+  for (obj in candidates) {
+    if (!is.null(obj)) return(obj)
+  }
+  NULL
+}
+
+# Function for extracting the core components from the model-setup object
+extract_model_setup_components <- function(model_setup) {
+  
+  # Predictor-name extraction across possible object naming conventions
+  predictors <- first_non_null(
+    model_setup$predictors,
+    model_setup$predictor_names,
+    model_setup$feature_names,
+    model_setup$x_vars
+  )
+  
+  # Target-variable extraction across possible object naming conventions
+  target <- first_non_null(
+    model_setup$target,
+    model_setup$target_var,
+    model_setup$y_var,
+    model_setup$label
+  )
+  
+  # Rolling-split extraction across possible object naming conventions
+  splits <- first_non_null(
+    model_setup$splits,
+    model_setup$rolling_splits,
+    model_setup$split_list
+  )
+  
+  # Full analytic dataset extraction where available
+  full_data <- first_non_null(
+    model_setup$data,
+    model_setup$panel,
+    model_setup$analysis_data,
+    model_setup$model_data
+  )
+  
+  # Defensive validation of required model-setup components
+  if (is.null(predictors)) stop("Predictor vector not found in model_setup object.")
+  if (is.null(target)) stop("Target variable name not found in model_setup object.")
+  if (is.null(splits)) stop("Rolling split list not found in model_setup object.")
+  
+  # Structured return object
+  list(
+    predictors = predictors,
+    target = target,
+    splits = splits,
+    full_data = full_data
+  )
+}
+
+# Resolve one fixed-origin split into explicit training and testing data frames.
+resolve_single_split <- function(split_obj, full_data = NULL) {
+  
+  # Direct extraction of stored training and testing data where available
+  train_df <- first_non_null(
+    split_obj$train_data,
+    split_obj$train,
+    split_obj$train_df
+  )
+  
+  test_df <- first_non_null(
+    split_obj$test_data,
+    split_obj$test,
+    split_obj$test_df
+  )
+  
+  # Split-name construction for downstream reporting
+  split_name <- first_non_null(
+    split_obj$split_name,
+    split_obj$name,
+    split_obj$id
+  )
+  
+  # Reconstruction of training data from row indices where direct data storage is absent
+  if (is.null(train_df) && !is.null(full_data)) {
+    train_index <- first_non_null(
+      split_obj$train_index,
+      split_obj$train_idx
+    )
+    
+    if (!is.null(train_index)) {
+      train_df <- full_data[train_index, , drop = FALSE]
+    }
+  }
+  
+  # Reconstruction of testing data from row indices where direct data storage is absent
+  if (is.null(test_df) && !is.null(full_data)) {
+    test_index <- first_non_null(
+      split_obj$test_index,
+      split_obj$test_idx
+    )
+    
+    if (!is.null(test_index)) {
+      test_df <- full_data[test_index, , drop = FALSE]
+    }
+  }
+  
+  # Default split label based on test year where available
+  if (is.null(split_name) && !is.null(split_obj$test_year)) {
+    split_name <- paste0("test_", split_obj$test_year)
+  }
+  
+  # Final defensive validation of split contents
+  if (is.null(train_df) || is.null(test_df)) {
+    stop("Split object does not contain resolvable training/testing data.")
+  }
+  
+  # Fallback label for unnamed split objects
+  if (is.null(split_name)) {
+    split_name <- "unnamed_split"
+  }
+  
+  # Structured return object
+  list(
+    train = as.data.frame(train_df),
+    test = as.data.frame(test_df),
+    split_name = as.character(split_name)
+  )
+}
+
+# Function for training-sample median imputation
+# Median values are estimated exclusively on the training sample to preserve no-leakage discipline
+train_median_impute <- function(train_df, test_df, predictor_names) {
+  
+  # Predictor-only extraction
+  train_x <- train_df[, predictor_names, drop = FALSE]
+  test_x  <- test_df[, predictor_names, drop = FALSE]
+  
+  # Numeric coercion for matrix-based learning algorithms
+  train_x[] <- lapply(train_x, function(col) suppressWarnings(as.numeric(col)))
+  test_x[]  <- lapply(test_x, function(col) suppressWarnings(as.numeric(col)))
+  
+  # Training-sample medians for each predictor
+  medians <- vapply(
+    train_x,
+    function(col) {
+      val <- median(col[is.finite(col)], na.rm = TRUE)
+      if (is.na(val)) 0 else val
+    },
+    numeric(1)
+  )
+  
+  # Imputation of non-finite and missing values using training-sample medians
+  for (j in seq_along(predictor_names)) {
+    var_name <- predictor_names[j]
+    med_j <- medians[[j]]
+    
+    bad_train <- !is.finite(train_x[[var_name]]) | is.na(train_x[[var_name]])
+    bad_test  <- !is.finite(test_x[[var_name]])  | is.na(test_x[[var_name]])
+    
+    train_x[[var_name]][bad_train] <- med_j
+    test_x[[var_name]][bad_test]   <- med_j
+  }
+  
+  # Structured return object
+  list(
+    train_x = train_x,
+    test_x = test_x,
+    medians = medians
+  )
+}
+
+# Function for scoring predicted probabilities in a rare-event classification setting
+score_binary_probabilities <- function(actual, prob, model_name, split_name, top_frac = 0.0025) {
+  
+  # Binary-target coercion
+  actual <- as.integer(actual)
+  
+  # Probability trimming for numerical stability
+  prob <- pmin(pmax(as.numeric(prob), 1e-6), 1 - 1e-6)
+  
+  # Basic test-sample counts
+  n_obs <- length(actual)
+  n_pos <- sum(actual == 1, na.rm = TRUE)
+  n_neg <- sum(actual == 0, na.rm = TRUE)
+  
+  # Default initialization of discrimination metrics
+  roc_auc <- NA_real_
+  pr_auc <- NA_real_
+  
+  # Metric calculation only when both classes are present in the test sample
+  if (n_pos > 0 && n_neg > 0) {
+    roc_auc <- as.numeric(
+      pROC::auc(response = actual, predictor = prob, quiet = TRUE)
+    )
+    
+    pr_auc <- PRROC::pr.curve(
+      scores.class0 = prob[actual == 1],
+      scores.class1 = prob[actual == 0],
+      curve = FALSE
+    )$auc.integral
+  }
+  
+  # Proper scoring rule for probability calibration
+  brier <- mean((prob - actual)^2, na.rm = TRUE)
+  
+  # Top-0.25percent classification rule based on ranked predicted risk
+  n_top <- max(1, ceiling(top_frac * n_obs))
+  top_idx <- order(prob, decreasing = TRUE)[seq_len(n_top)]
+  top_flag <- rep(FALSE, n_obs)
+  top_flag[top_idx] <- TRUE
+  
+  # Precision among highest-risk observations
+  top_0.25percent_precision <- mean(actual[top_flag] == 1, na.rm = TRUE)
+  
+  # Failure capture rate among highest-risk observations
+  top_0.25percent_capture <- if (n_pos > 0) {
+    sum(actual[top_flag] == 1, na.rm = TRUE) / n_pos
+  } else {
+    NA_real_
+  }
+  
+  # Sensitivity at the top-0.25percent classification threshold
+  sensitivity_top_0.25percent <- top_0.25percent_capture
+  
+  # Specificity at the top-0.25percent classification threshold
+  specificity_top_0.25percent <- if (n_neg > 0) {
+    sum(actual[!top_flag] == 0, na.rm = TRUE) / n_neg
+  } else {
+    NA_real_
+  }
+  
+  # Split-level metric table
+  tibble(
+    split = split_name,
+    model = model_name,
+    n_test = n_obs,
+    positives_test = n_pos,
+    negatives_test = n_neg,
+    roc_auc = roc_auc,
+    pr_auc = pr_auc,
+    brier = brier,
+    top_0.25percent_capture = top_0.25percent_capture,
+    top_0.25percent_precision = top_0.25percent_precision,
+    sensitivity_top_0.25percent = sensitivity_top_0.25percent,
+    specificity_top_0.25percent = specificity_top_0.25percent
+  )
+}
+
+# Function for constructing a chronological validation fold within the training sample
+# Validation observations are drawn from the final 20 percent of the training sample
+make_xgb_validation_split <- function(train_df) {
+  
+  # Date-ordered validation split where reporting dates are available
+  if ("rptdt" %in% names(train_df)) {
+    train_df <- train_df %>%
+      mutate(rptdt = as.Date(rptdt)) %>%
+      arrange(rptdt, idrssd)
+    
+    n <- nrow(train_df)
+    n_val <- max(1, floor(0.20 * n))
+    
+    val_idx <- seq.int(from = n - n_val + 1, to = n)
+    fit_idx <- setdiff(seq_len(n), val_idx)
+  } else {
+    
+    # Fallback split based on row ordering if date information is unavailable
+    n <- nrow(train_df)
+    n_val <- max(1, floor(0.20 * n))
+    val_idx <- seq.int(from = n - n_val + 1, to = n)
+    fit_idx <- setdiff(seq_len(n), val_idx)
+  }
+  
+  # Structured return object
+  list(
+    fit_idx = fit_idx,
+    val_idx = val_idx
+  )
+}
+
+# Function for fitting a Random Forest model and generating test-sample probabilities
+fit_predict_random_forest <- function(train_df, test_df, predictor_names, target_name, seed = 123) {
+  
+  # Factor target required for probabilistic classification in ranger
+  train_target <- factor(as.integer(train_df[[target_name]]), levels = c(0, 1))
+  
+  # Random Forest estimation dataset
+  rf_train <- cbind(
+    train_df[, predictor_names, drop = FALSE],
+    .target = train_target
+  )
+  
+  # Random Forest model estimation
+  rf_fit <- ranger::ranger(
+    formula = .target ~ .,
+    data = rf_train,
+    probability = TRUE,
+    num.trees = 1000,
+    mtry = max(1, floor(sqrt(length(predictor_names)))),
+    min.node.size = 10,
+    sample.fraction = 0.632,
+    importance = "impurity",
+    oob.error = FALSE,
+    verbose = FALSE,
+    seed = seed
+  )
+  
+  # Test-sample probability prediction for the failure class
+  rf_prob <- predict(
+    rf_fit,
+    data = test_df[, predictor_names, drop = FALSE]
+  )$predictions[, "1"]
+  
+  # Structured return object
+  list(
+    model = rf_fit,
+    prob = as.numeric(rf_prob)
+  )
+}
+
+# Fit unweighted and conservative weighted XGBoost specifications for calibration comparison.
+fit_predict_xgboost <- function(train_df, test_df, predictor_names, target_name, seed = 123) {
+  
+  # Chronological validation split within the training sample
+  split_idx <- make_xgb_validation_split(train_df)
+  
+  # Model matrices for fit, validation, and test segments
+  x_fit <- as.matrix(train_df[split_idx$fit_idx, predictor_names, drop = FALSE])
+  y_fit <- as.numeric(train_df[[target_name]][split_idx$fit_idx])
+  
+  x_val <- as.matrix(train_df[split_idx$val_idx, predictor_names, drop = FALSE])
+  y_val <- as.numeric(train_df[[target_name]][split_idx$val_idx])
+  
+  x_test <- as.matrix(test_df[, predictor_names, drop = FALSE])
+  
+  # Full-sample fallback objects for edge cases in which one internal subset contains only one class
+  x_all <- as.matrix(train_df[, predictor_names, drop = FALSE])
+  y_all <- as.numeric(train_df[[target_name]])
+  
+  # Fallback path when chronological sub-samples are not suitable for early stopping
+  if (length(unique(y_fit)) < 2 || length(unique(y_val)) < 2) {
+    
+    dtrain_all <- xgboost::xgb.DMatrix(data = x_all, label = y_all)
+    dtest <- xgboost::xgb.DMatrix(data = x_test)
+    
+    # Standard imbalance ratio used for the weighted specification
+    pos_weight_all <- sum(y_all == 0) / max(1, sum(y_all == 1))
+    
+    # Unweighted probability specification
+    xgb_unweighted <- xgboost::xgb.train(
+      params = list(
+        objective = "binary:logistic",
+        eval_metric = c("logloss", "aucpr"),
+        eta = 0.03,
+        max_depth = 3,
+        min_child_weight = 10,
+        subsample = 0.80,
+        colsample_bytree = 0.80,
+        lambda = 1.0,
+        alpha = 0.0,
+        max_delta_step = 0,
+        tree_method = "hist"
+      ),
+      data = dtrain_all,
+      nrounds = 400,
+      verbose = 0
+    )
+    
+    # Conservative weighted probability specification
+    # The weighted version retains class reweighting but uses more conservative updates.
+    xgb_weighted_conservative <- xgboost::xgb.train(
+      params = list(
+        objective = "binary:logistic",
+        eval_metric = c("logloss", "aucpr"),
+        eta = 0.03,
+        max_depth = 3,
+        min_child_weight = 10,
+        subsample = 0.80,
+        colsample_bytree = 0.80,
+        lambda = 1.0,
+        alpha = 0.0,
+        scale_pos_weight = pos_weight_all,
+        max_delta_step = 1,
+        tree_method = "hist"
+      ),
+      data = dtrain_all,
+      nrounds = 400,
+      verbose = 0
+    )
+    
+    prob_unweighted <- predict(xgb_unweighted, newdata = dtest)
+    prob_weighted_conservative <- predict(xgb_weighted_conservative, newdata = dtest)
+    
+    return(list(
+      models = list(
+        xgboost_unweighted = xgb_unweighted,
+        xgboost_weighted_conservative = xgb_weighted_conservative
+      ),
+      prob = list(
+        xgboost_unweighted = as.numeric(prob_unweighted),
+        xgboost_weighted_conservative = as.numeric(prob_weighted_conservative)
+      )
+    ))
+  }
+  
+  # DMatrix construction for standard estimation path
+  dfit <- xgboost::xgb.DMatrix(data = x_fit, label = y_fit)
+  dval <- xgboost::xgb.DMatrix(data = x_val, label = y_val)
+  dtest <- xgboost::xgb.DMatrix(data = x_test)
+  
+  # Standard imbalance ratio used for the weighted specification
+  pos_weight_fit <- sum(y_fit == 0) / max(1, sum(y_fit == 1))
+  
+  # Unweighted probability specification
+  xgb_unweighted <- xgboost::xgb.train(
+    params = list(
+      objective = "binary:logistic",
+      eval_metric = c("logloss", "aucpr"),
+      eta = 0.03,
+      max_depth = 3,
+      min_child_weight = 10,
+      subsample = 0.80,
+      colsample_bytree = 0.80,
+      lambda = 1.0,
+      alpha = 0.0,
+      max_delta_step = 0,
+      tree_method = "hist"
+    ),
+    data = dfit,
+    evals = list(train = dfit, validation = dval),
+    nrounds = 1000,
+    early_stopping_rounds = 30,
+    verbose = 0
+  )
+  
+  # Conservative weighted probability specification
+  # The weighted version applies imbalance correction while constraining update size.
+  xgb_weighted_conservative <- xgboost::xgb.train(
+    params = list(
+      objective = "binary:logistic",
+      eval_metric = c("logloss", "aucpr"),
+      eta = 0.03,
+      max_depth = 3,
+      min_child_weight = 10,
+      subsample = 0.80,
+      colsample_bytree = 0.80,
+      lambda = 1.0,
+      alpha = 0.0,
+      scale_pos_weight = pos_weight_fit,
+      max_delta_step = 1,
+      tree_method = "hist"
+    ),
+    data = dfit,
+    evals = list(train = dfit, validation = dval),
+    nrounds = 1000,
+    early_stopping_rounds = 30,
+    verbose = 0
+  )
+  
+  # Test-sample probability prediction
+  prob_unweighted <- predict(xgb_unweighted, newdata = dtest)
+  prob_weighted_conservative <- predict(xgb_weighted_conservative, newdata = dtest)
+  
+  # Structured return object
+  list(
+    models = list(
+      xgboost_unweighted = xgb_unweighted,
+      xgboost_weighted_conservative = xgb_weighted_conservative
+    ),
+    prob = list(
+      xgboost_unweighted = as.numeric(prob_unweighted),
+      xgboost_weighted_conservative = as.numeric(prob_weighted_conservative)
+    )
+  )
+}
+
+# Main function for rolling out-of-time estimation of Random Forest and XGBoost
+run_ml_rolling_models <- function(model_setup, seed = 123) {
+  
+  # Core model-setup extraction
+  components <- extract_model_setup_components(model_setup)
+  
+  predictor_names <- components$predictors
+  target_name <- components$target
+  split_list <- components$splits
+  full_data <- components$full_data
+  
+  # Output containers
+  metrics_out <- vector("list", length(split_list))
+  prediction_out <- vector("list", length(split_list))
+  model_out <- vector("list", length(split_list))
+  
+  # Rolling evaluation loop
+  for (i in seq_along(split_list)) {
+    
+    # Split resolution into explicit training and testing data
+    split_resolved <- resolve_single_split(split_list[[i]], full_data = full_data)
+    split_name <- split_resolved$split_name
+    
+    train_raw <- split_resolved$train
+    test_raw <- split_resolved$test
+    
+    # Required-column retention
+    keep_cols <- unique(c("idrssd", "rptdt", target_name, predictor_names))
+    keep_cols <- keep_cols[keep_cols %in% names(train_raw)]
+    
+    train_raw <- train_raw[, keep_cols, drop = FALSE]
+    test_raw <- test_raw[, keep_cols, drop = FALSE]
+    
+    # Binary-target coercion
+    train_raw[[target_name]] <- as.integer(train_raw[[target_name]])
+    test_raw[[target_name]] <- as.integer(test_raw[[target_name]])
+    
+    # Training-only imputation
+    imputed <- train_median_impute(
+      train_df = train_raw,
+      test_df = test_raw,
+      predictor_names = predictor_names
+    )
+    
+    # Final training and testing matrices after imputation
+    train_model <- cbind(
+      train_raw[, setdiff(names(train_raw), predictor_names), drop = FALSE],
+      imputed$train_x
+    )
+    
+    test_model <- cbind(
+      test_raw[, setdiff(names(test_raw), predictor_names), drop = FALSE],
+      imputed$test_x
+    )
+    
+# Random Forest estimation and prediction
+rf_fit <- fit_predict_random_forest(
+  train_df = train_model,
+  test_df = test_model,
+  predictor_names = predictor_names,
+  target_name = target_name,
+  seed = seed + i
+)
+
+# Split-level scoring for Random Forest
+rf_metrics <- score_binary_probabilities(
+  actual = test_model[[target_name]],
+  prob = rf_fit$prob,
+  model_name = "random_forest",
+  split_name = split_name
+)
+
+# XGBoost estimation and prediction
+xgb_fit <- fit_predict_xgboost(
+  train_df = train_model,
+  test_df = test_model,
+  predictor_names = predictor_names,
+  target_name = target_name,
+  seed = seed + 1000 + i
+)
+
+# Split-level scoring for the unweighted XGBoost specification
+xgb_unweighted_metrics <- score_binary_probabilities(
+  actual = test_model[[target_name]],
+  prob = xgb_fit$prob$xgboost_unweighted,
+  model_name = "xgboost_unweighted",
+  split_name = split_name
+)
+
+# Split-level scoring for the conservative weighted XGBoost specification
+xgb_weighted_conservative_metrics <- score_binary_probabilities(
+  actual = test_model[[target_name]],
+  prob = xgb_fit$prob$xgboost_weighted_conservative,
+  model_name = "xgboost_weighted_conservative",
+  split_name = split_name
+)
+
+# Metric-table storage
+metrics_out[[i]] <- bind_rows(
+  rf_metrics,
+  xgb_unweighted_metrics,
+  xgb_weighted_conservative_metrics
+)
+
+# Prediction-table storage
+prediction_out[[i]] <- tibble(
+  split = split_name,
+  idrssd = if ("idrssd" %in% names(test_model)) test_model$idrssd else NA,
+  rptdt = if ("rptdt" %in% names(test_model)) test_model$rptdt else NA,
+  actual = test_model[[target_name]],
+  prob_random_forest = rf_fit$prob,
+  prob_xgboost_unweighted = xgb_fit$prob$xgboost_unweighted,
+  prob_xgboost_weighted_conservative = xgb_fit$prob$xgboost_weighted_conservative
+)
+
+# Model-object storage
+model_out[[i]] <- list(
+  split = split_name,
+  random_forest = rf_fit$model,
+  xgboost_unweighted = xgb_fit$models$xgboost_unweighted,
+  xgboost_weighted_conservative = xgb_fit$models$xgboost_weighted_conservative
+)
+    
+    # Progress message
+    message(sprintf("Completed %s", split_name))
+  }
+  
+  # Combined split-level metric table
+  metrics_tbl <- bind_rows(metrics_out)
+  
+  # Combined prediction table
+  predictions_tbl <- bind_rows(prediction_out)
+  
+  # Model-level summary table across rolling splits
+  summary_tbl <- metrics_tbl %>%
+    group_by(model) %>%
+    summarise(
+      mean_roc_auc = mean(roc_auc, na.rm = TRUE),
+      mean_pr_auc = mean(pr_auc, na.rm = TRUE),
+      mean_brier = mean(brier, na.rm = TRUE),
+      mean_top_0.25percent_capture = mean(top_0.25percent_capture, na.rm = TRUE),
+      median_roc_auc = median(roc_auc, na.rm = TRUE),
+      median_pr_auc = median(pr_auc, na.rm = TRUE),
+      median_brier = median(brier, na.rm = TRUE),
+      median_top_0.25percent_capture = median(top_0.25percent_capture, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    arrange(desc(mean_pr_auc), desc(mean_roc_auc))
+  
+  # Structured return object
+  list(
+    metrics = metrics_tbl,
+    predictions = predictions_tbl,
+    summary = summary_tbl,
+    fitted_models = model_out,
+    predictors = predictor_names,
+    target = target_name
+  )
+}
+
+# Function for combining existing econometric results with the new machine-learning results
+combine_glm_and_ml_results <- function(results_glm_light, results_ml) {
+  
+  # Flexible extraction of metric tables from either nested or flat objects
+  glm_metrics <- first_non_null(results_glm_light$metrics, results_glm_light)
+  ml_metrics <- first_non_null(results_ml$metrics, results_ml)
+  
+  # Row-binding of all split-level model metrics
+  combined_metrics <- bind_rows(glm_metrics, ml_metrics)
+  
+  # Unified model-comparison summary table
+  combined_summary <- combined_metrics %>%
+    group_by(model) %>%
+    summarise(
+      mean_roc_auc = mean(roc_auc, na.rm = TRUE),
+      mean_pr_auc = mean(pr_auc, na.rm = TRUE),
+      mean_brier = mean(brier, na.rm = TRUE),
+      mean_top_0.25percent_capture = mean(top_0.25percent_capture, na.rm = TRUE),
+      median_roc_auc = median(roc_auc, na.rm = TRUE),
+      median_pr_auc = median(pr_auc, na.rm = TRUE),
+      median_brier = median(brier, na.rm = TRUE),
+      median_top_0.25percent_capture = median(top_0.25percent_capture, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    arrange(desc(mean_pr_auc), desc(mean_roc_auc))
+  
+  # Structured return object
+  list(
+    metrics = combined_metrics,
+    summary = combined_summary
+  )
+}
+```
+
+
+```{r run-ml-models}
+# Machine-learning estimation for both fixed-origin pooled 4-quarter specifications
+results_4q_ml_25_to_2019 <- run_ml_rolling_models(
+  model_setup = model_setup_4q_25_to_2019,
+  seed = 20260314
+)
+
+results_4q_ml_23_to_2023 <- run_ml_rolling_models(
+  model_setup = model_setup_4q_23_to_2023,
+  seed = 20260314
+)
+
+# Machine-learning-only summary tables
+results_4q_ml_25_to_2019$summary
+results_4q_ml_23_to_2023$summary
+
+# Combined comparison tables within each fixed-origin specification
+results_4q_all_models_25_to_2019 <- combine_glm_and_ml_results(
+  results_glm_light = results_4q_25_to_2019,
+  results_ml = results_4q_ml_25_to_2019
+)
+
+results_4q_all_models_23_to_2023 <- combine_glm_and_ml_results(
+  results_glm_light = results_4q_23_to_2023,
+  results_ml = results_4q_ml_23_to_2023
+)
+
+results_4q_all_models_25_to_2019$summary
+results_4q_all_models_23_to_2023$summary
+
+# Headline machine-learning metrics for the retained thesis models
+ml_metrics_headline <- bind_rows(
+  results_4q_ml_25_to_2019$metrics %>%
+    mutate(spec_name = "4q_25_to_2019", .before = 1),
+  results_4q_ml_23_to_2023$metrics %>%
+    mutate(spec_name = "4q_23_to_2023", .before = 1)
+) %>%
+  filter(model %in% c("random_forest", "xgboost_unweighted")) %>%
+  mutate(
+    model = case_when(
+      model == "xgboost_unweighted" ~ "xgboost",
+      TRUE ~ model
+    )
+  ) %>%
+  select(
+    spec_name,
+    split,
+    model,
+    n_test,
+    positives_test,
+    negatives_test,
+    roc_auc,
+    pr_auc,
+    brier,
+    top_0.25percent_capture,
+    top_0.25percent_precision,
+    sensitivity_top_0.25percent,
+    specificity_top_0.25percent
+  )
+
+# Headline econometric metrics for the retained thesis models
+glm_metrics_headline <- bind_rows(
+  results_4q_25_to_2019$metrics %>%
+    filter(sample == "test") %>%
+    transmute(
+      spec_name = "4q_25_to_2019",
+      split = split_name,
+      model = model,
+      n_test = n,
+      positives_test = positives,
+      negatives_test = negatives,
+      roc_auc = roc_auc,
+      pr_auc = pr_auc,
+      brier = brier,
+      top_0.25percent_capture = top_0.25percent_capture,
+      top_0.25percent_precision = top_0.25percent_precision,
+      sensitivity_top_0.25percent = sensitivity_top_0.25percent,
+      specificity_top_0.25percent = specificity_top_0.25percent
+    ),
+  results_4q_23_to_2023$metrics %>%
+    filter(sample == "test") %>%
+    transmute(
+      spec_name = "4q_23_to_2023",
+      split = split_name,
+      model = model,
+      n_test = n,
+      positives_test = positives,
+      negatives_test = negatives,
+      roc_auc = roc_auc,
+      pr_auc = pr_auc,
+      brier = brier,
+      top_0.25percent_capture = top_0.25percent_capture,
+      top_0.25percent_precision = top_0.25percent_precision,
+      sensitivity_top_0.25percent = sensitivity_top_0.25percent,
+      specificity_top_0.25percent = specificity_top_0.25percent
+    )
+)
+
+# Final pooled-spec comparison table
+results_4q_headline_metrics <- bind_rows(
+  glm_metrics_headline,
+  ml_metrics_headline
+) %>%
+  mutate(
+    spec_label = case_when(
+      spec_name == "4q_25_to_2019" ~ "4Q, 25 vars, test 2011-2019",
+      spec_name == "4q_23_to_2023" ~ "4Q, 23 vars, test 2011-2023",
+      TRUE ~ spec_name
+    )
+  ) %>%
+  arrange(spec_name, desc(pr_auc), desc(roc_auc), model)
+
+# Since there is now one pooled test block per specification, no rolling mean/median summary is needed.
+results_4q_headline_summary <- results_4q_headline_metrics %>%
+  select(
+    spec_name,
+    spec_label,
+    model,
+    n_test,
+    positives_test,
+    negatives_test,
+    roc_auc,
+    pr_auc,
+    brier,
+    top_0.25percent_capture,
+    top_0.25percent_precision,
+    sensitivity_top_0.25percent,
+    specificity_top_0.25percent
+  ) %>%
+  arrange(spec_name, desc(pr_auc), desc(roc_auc), model)
+
+results_4q_headline_summary
+```
+
+
+```{r extract-interpretation-tables}
+# Helper function for extracting the single fixed-origin split name
+get_only_split_name <- function(model_setup) {
+  split_names <- names(model_setup$splits)
+  if (length(split_names) != 1L) {
+    stop("Expected exactly one split in model_setup$splits")
+  }
+  split_names[[1]]
+}
+
+# Helper function for extracting top random-forest importance
+extract_rf_importance <- function(results_ml, spec_name, top_n = 15L) {
+  rf_model <- results_ml$fitted_models[[1]]$random_forest
+  
+  tibble(
+    spec_name = spec_name,
+    variable = names(rf_model$variable.importance),
+    rf_importance = as.numeric(rf_model$variable.importance)
+  ) %>%
+    arrange(desc(rf_importance)) %>%
+    slice_head(n = top_n)
+}
+
+# Helper function for fitting an interpretable logit on the fixed-origin training sample
+# The purpose of this table is directional interpretation rather than model selection.
+extract_logit_direction_table <- function(model_setup, spec_name) {
+  split_name <- get_only_split_name(model_setup)
+  prep <- prepare_train_test_matrices(model_setup = model_setup, split_name = split_name)
+  
+  train_dt <- copy(prep$train_dt)
+  predictors <- prep$predictors
+  
+  glm_formula <- as.formula(
+    paste("target_y ~", paste(predictors, collapse = " + "))
+  )
+  
+  logit_fit <- stats::glm(
+    formula = glm_formula,
+    data = train_dt,
+    family = stats::binomial(link = "logit"),
+    control = stats::glm.control(maxit = 50)
+  )
+  
+  coef_mat <- summary(logit_fit)$coefficients
+  coef_dt <- as.data.table(coef_mat, keep.rownames = "variable")
+  setnames(coef_dt, c("variable", "estimate", "std_error", "z_value", "p_value"))
+  
+  train_sds <- sapply(train_dt[, ..predictors], sd, na.rm = TRUE)
+  train_sds_dt <- tibble(
+    variable = names(train_sds),
+    train_sd = as.numeric(train_sds)
+  )
+  
+  coef_tbl <- as_tibble(coef_dt) %>%
+    filter(variable != "(Intercept)") %>%
+    left_join(train_sds_dt, by = "variable") %>%
+    mutate(
+      spec_name = spec_name,
+      odds_ratio = exp(estimate),
+      standardized_logit_effect = estimate * train_sd,
+      direction = case_when(
+        estimate > 0 ~ "more -> higher failure risk",
+        estimate < 0 ~ "more -> lower failure risk",
+        TRUE ~ "no directional effect"
+      )
+    ) %>%
+    select(
+      spec_name,
+      variable,
+      estimate,
+      odds_ratio,
+      standardized_logit_effect,
+      std_error,
+      z_value,
+      p_value,
+      direction
+    ) %>%
+    arrange(desc(abs(standardized_logit_effect)))
+  
+  coef_tbl
+}
+
+# Random-forest importance tables for the retained specifications
+rf_importance_25 <- extract_rf_importance(
+  results_ml = results_4q_ml_25_to_2019,
+  spec_name = "4q_25_to_2019",
+  top_n = 15L
+)
+
+rf_importance_23 <- extract_rf_importance(
+  results_ml = results_4q_ml_23_to_2023,
+  spec_name = "4q_23_to_2023",
+  top_n = 15L
+)
+
+# Direction/sign tables from fixed-origin training-sample logits
+logit_direction_25 <- extract_logit_direction_table(
+  model_setup = model_setup_4q_25_to_2019,
+  spec_name = "4q_25_to_2019"
+)
+
+logit_direction_23 <- extract_logit_direction_table(
+  model_setup = model_setup_4q_23_to_2023,
+  spec_name = "4q_23_to_2023"
+)
+
+# Combined tables for easier inspection
+rf_importance_all <- bind_rows(rf_importance_25, rf_importance_23)
+logit_direction_all <- bind_rows(logit_direction_25, logit_direction_23)
+
+rf_importance_all
+logit_direction_all
+```
+
+```{r export-logit-coefficients}
+# Helper function for extracting full fixed-origin logit coefficient tables
+extract_logit_coefficient_table <- function(model_setup, spec_name, include_intercept = FALSE) {
+  split_name <- get_only_split_name(model_setup)
+  prep <- prepare_train_test_matrices(model_setup = model_setup, split_name = split_name)
+  
+  train_dt <- copy(prep$train_dt)
+  predictors <- prep$predictors
+  
+  glm_formula <- as.formula(
+    paste("target_y ~", paste(predictors, collapse = " + "))
+  )
+  
+  logit_fit <- withCallingHandlers(
+    stats::glm(
+      formula = glm_formula,
+      data = train_dt,
+      family = stats::binomial(link = "logit"),
+      control = stats::glm.control(maxit = 50)
+    ),
+    warning = function(w) {
+      if (
+        grepl(
+          "glm.fit: fitted probabilities numerically 0 or 1 occurred|glm.fit: algorithm did not converge",
+          conditionMessage(w)
+        )
+      ) {
+        invokeRestart("muffleWarning")
+      }
+    }
+  )
+  
+  coef_mat <- summary(logit_fit)$coefficients
+  coef_dt <- as.data.table(coef_mat, keep.rownames = "variable")
+  setnames(coef_dt, c("variable", "estimate", "std_error", "z_value", "p_value"))
+  
+  train_sds <- sapply(train_dt[, ..predictors], sd, na.rm = TRUE)
+  train_sds_dt <- data.table(
+    variable = names(train_sds),
+    train_sd = as.numeric(train_sds)
+  )
+  
+  coef_dt <- merge(coef_dt, train_sds_dt, by = "variable", all.x = TRUE)
+  
+  if (!include_intercept) {
+    coef_dt <- coef_dt[variable != "(Intercept)"]
+  }
+  
+  zcrit <- stats::qnorm(0.975)
+  
+  # First-stage coefficient intervals on the logit scale
+  coef_dt[
+    ,
+    `:=`(
+      spec_name = spec_name,
+      conf_low = estimate - zcrit * std_error,
+      conf_high = estimate + zcrit * std_error
+    )
+  ]
+  
+  # Second-stage transforms that depend on previously created columns
+  coef_dt[
+    ,
+    `:=`(
+      odds_ratio = exp(estimate),
+      odds_ratio_conf_low = exp(conf_low),
+      odds_ratio_conf_high = exp(conf_high),
+      standardized_logit_effect = estimate * train_sd,
+      direction = fifelse(
+        estimate > 0,
+        "more -> higher failure risk",
+        fifelse(
+          estimate < 0,
+          "more -> lower failure risk",
+          "no directional effect"
+        )
+      )
+    )
+  ]
+  
+  setcolorder(
+    coef_dt,
+    c(
+      "spec_name",
+      "variable",
+      "estimate",
+      "std_error",
+      "z_value",
+      "p_value",
+      "conf_low",
+      "conf_high",
+      "odds_ratio",
+      "odds_ratio_conf_low",
+      "odds_ratio_conf_high",
+      "train_sd",
+      "standardized_logit_effect",
+      "direction"
+    )
+  )
+  
+  as_tibble(coef_dt) %>%
+    arrange(desc(abs(standardized_logit_effect)))
+}
+
+# Full coefficient tables for the retained thesis specifications
+logit_coef_25 <- extract_logit_coefficient_table(
+  model_setup = model_setup_4q_25_to_2019,
+  spec_name = "4q_25_to_2019",
+  include_intercept = FALSE
+)
+
+logit_coef_23 <- extract_logit_coefficient_table(
+  model_setup = model_setup_4q_23_to_2023,
+  spec_name = "4q_23_to_2023",
+  include_intercept = FALSE
+)
+
+logit_coef_all <- bind_rows(logit_coef_25, logit_coef_23)
+
+# Output directory for thesis tables
+tbl_dir <- file.path(out_dir, "tables")
+if (!dir.exists(tbl_dir)) {
+  dir.create(tbl_dir, recursive = TRUE)
+}
+
+# Persisted coefficient tables for appendix and later write-up
+fwrite(
+  logit_coef_25,
+  file.path(tbl_dir, "logit_coefficients_4q_25_to_2019.csv")
+)
+
+fwrite(
+  logit_coef_23,
+  file.path(tbl_dir, "logit_coefficients_4q_23_to_2023.csv")
+)
+
+fwrite(
+  logit_coef_all,
+  file.path(tbl_dir, "logit_coefficients_all_specs.csv")
+)
+
+saveRDS(
+  logit_coef_all,
+  file.path(tbl_dir, "logit_coefficients_all_specs.rds")
+)
+
+print(logit_coef_25, n = Inf, width = Inf)
+print(logit_coef_23, n = Inf, width = Inf)
+```
+
+```{r construct-watchlist-counts}
+# Watchlist count table based on the final pooled headline summary
+watchlist_counts <- results_4q_headline_summary %>%
+  mutate(
+    top_frac = 0.0025,
+    flagged_n = pmax(1L, ceiling(top_frac * n_test)),
+    tp_from_capture = round(top_0.25percent_capture * positives_test),
+    tp_from_precision = round(top_0.25percent_precision * flagged_n),
+    reconstruction_gap = abs(tp_from_capture - tp_from_precision),
+    true_positive_n = if_else(
+      reconstruction_gap <= 1L,
+      as.integer(round((tp_from_capture + tp_from_precision) / 2)),
+      NA_integer_
+    ),
+    false_positive_n = flagged_n - true_positive_n,
+    false_negative_n = positives_test - true_positive_n,
+    true_negative_n = negatives_test - false_positive_n,
+    baseline_failure_rate = positives_test / n_test,
+    watchlist_failure_rate = true_positive_n / flagged_n,
+    lift_vs_baseline = watchlist_failure_rate / baseline_failure_rate
+  ) %>%
+  transmute(
+    spec_name,
+    spec_label,
+    model,
+    n_test,
+    positives_test,
+    negatives_test,
+    flagged_n,
+    true_positive_n,
+    false_positive_n,
+    false_negative_n,
+    true_negative_n,
+    top_0.25percent_capture,
+    top_0.25percent_precision,
+    baseline_failure_rate,
+    watchlist_failure_rate,
+    lift_vs_baseline,
+    reconstruction_gap
+  ) %>%
+  arrange(spec_name, desc(top_0.25percent_precision), desc(top_0.25percent_capture), model)
+
+print(watchlist_counts, n = Inf, width = Inf)
+
+tbl_dir <- file.path(out_dir, "tables")
+if (!dir.exists(tbl_dir)) {
+  dir.create(tbl_dir, recursive = TRUE)
+}
+
+fwrite(
+  watchlist_counts,
+  file.path(tbl_dir, "watchlist_counts_thesis.csv")
+)
+
+saveRDS(
+  watchlist_counts,
+  file.path(tbl_dir, "watchlist_counts_thesis.rds")
+)
+
+if (any(watchlist_counts$reconstruction_gap > 1L, na.rm = TRUE)) {
+  warning("Some reconstructed watchlist counts differ by more than 1 due to rounded summary metrics.")
+}
+```
+
+
+```{r plot-model-comparison}
+# Required plotting packages
+if (!requireNamespace("ggplot2", quietly = TRUE)) {
+  stop("Package 'ggplot2' is required. Install it with install.packages('ggplot2').")
+}
+if (!requireNamespace("scales", quietly = TRUE)) {
+  stop("Package 'scales' is required. Install it with install.packages('scales').")
+}
+
+library(ggplot2)
+library(scales)
+
+# Model-comparison summaries for both retained fixed-origin specifications
+model_compare_plot_data <- rbindlist(
+  list(
+    copy(as.data.table(results_4q_all_models_25_to_2019$summary))[
+      , `:=`(
+        spec_name = "4q_25_to_2019",
+        spec_label = "4Q, 25 variables\nTest window: 2011-2019"
+      )
+    ],
+    copy(as.data.table(results_4q_all_models_23_to_2023$summary))[
+      , `:=`(
+        spec_name = "4q_23_to_2023",
+        spec_label = "4Q, 23 variables\nTest window: 2011-2023"
+      )
+    ]
+  ),
+  use.names = TRUE,
+  fill = TRUE
+)
+
+model_compare_plot_data[
+  ,
+  model_label := fcase(
+    model == "logit", "Logit",
+    model == "random_forest", "Random\nForest",
+    model == "ridge", "Ridge",
+    model == "lasso", "Lasso",
+    model == "xgboost_unweighted", "XGBoost\nUnweighted",
+    model == "xgboost_weighted_conservative", "XGBoost\nWeighted"
+  )
+]
+
+model_compare_plot_data[
+  ,
+  model_label := factor(
+    model_label,
+    levels = c(
+      "Logit",
+      "Random\nForest",
+      "Ridge",
+      "XGBoost\nUnweighted",
+      "XGBoost\nWeighted",
+      "Lasso"
+    )
+  )
+]
+
+# Long plotting table with retained performance metrics
+model_compare_plot_long <- melt(
+  model_compare_plot_data,
+  id.vars = c("spec_name", "spec_label", "model", "model_label"),
+  measure.vars = c(
+    "mean_pr_auc",
+    "mean_roc_auc",
+    "mean_brier",
+    "mean_top_0.25percent_capture"
+  ),
+  variable.name = "metric_name",
+  value.name = "metric_value"
+)
+
+# Publication-facing metric labels
+model_compare_plot_long[
+  ,
+  metric_label := fcase(
+    metric_name == "mean_pr_auc", "PR AUC",
+    metric_name == "mean_roc_auc", "ROC AUC",
+    metric_name == "mean_brier", "Brier Score",
+    metric_name == "mean_top_0.25percent_capture", "Top-0.25% Capture"
+  )
+]
+
+# Value labels
+model_compare_plot_long[
+  ,
+  metric_value_label := ifelse(
+    metric_name == "mean_brier",
+    scales::number(metric_value, accuracy = 0.0001),
+    scales::number(metric_value, accuracy = 0.001)
+  )
+]
+
+
+# Color palette
+model_palette <- c(
+  "Logit" = "#1B3A57",
+  "Random\nForest" = "#2A9D8F",
+  "Ridge" = "#4C78A8",
+  "XGBoost\nUnweighted" = "#E09F3E",
+  "XGBoost\nWeighted" = "#C8553D",
+  "Lasso" = "#B279A2"
+)
+
+# Main publication-style figure
+fig_model_compare_by_spec <- ggplot(
+  model_compare_plot_long,
+  aes(x = model_label, y = metric_value, color = model_label)
+) +
+  geom_linerange(
+    aes(ymin = 0, ymax = metric_value),
+    linewidth = 0.8,
+    alpha = 0.55,
+    show.legend = FALSE
+  ) +
+  geom_point(size = 3.6, show.legend = FALSE) +
+  geom_text(
+    aes(y = metric_value, label = metric_value_label),
+    vjust = -0.95,
+    size = 3.2,
+    fontface = "bold",
+    color = "black",
+    show.legend = FALSE
+  ) +
+  facet_grid(
+    rows = vars(metric_label),
+    cols = vars(spec_label),
+    scales = "free_y",
+    switch = "y"
+  ) +
+  scale_color_manual(values = model_palette) +
+  scale_y_continuous(
+    labels = scales::label_number(accuracy = 0.001),
+    expand = expansion(mult = c(0.04, 0.16))
+  ) +
+  labs(
+    title = "Out-of-Sample Model Performance for 4-Quarter-Ahead Bank Failure Prediction",
+    subtitle = "Fixed-origin design: training on 2001-2010 with pooled future holdouts",
+    x = NULL,
+    y = NULL,
+    caption = "Higher values indicate better performance except for Brier Score, where lower is better."
+  ) +
+  coord_cartesian(clip = "off") +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(size = 16, face = "bold"),
+    plot.subtitle = element_text(size = 11, margin = margin(b = 10)),
+    plot.caption = element_text(size = 9, hjust = 0, margin = margin(t = 10)),
+    strip.placement = "outside",
+    strip.text.y.left = element_text(angle = 0, face = "bold", size = 11),
+    strip.text.x = element_text(face = "bold", size = 11),
+    axis.text.x = element_text(
+      size = 10,
+      face = "bold",
+      angle = 18,
+      hjust = 1,
+      vjust = 1,
+      lineheight = 0.9,
+      margin = margin(t = 6)
+    ),
+    axis.text.y = element_text(size = 9),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.major.y = element_line(color = "grey85", linewidth = 0.35),
+    panel.spacing.x = grid::unit(1.6, "lines"),
+    panel.spacing.y = grid::unit(0.8, "lines"),
+    plot.margin = margin(10, 24, 10, 10)
+  )
+
+fig_model_compare_by_spec
+
+# Save figure outputs
+fig_dir <- file.path(out_dir, "figures")
+if (!dir.exists(fig_dir)) {
+  dir.create(fig_dir, recursive = TRUE)
+}
+
+ggsave(
+  filename = file.path(fig_dir, "model_comparison_by_spec.png"),
+  plot = fig_model_compare_by_spec,
+  width = 16,
+  height = 10,
+  dpi = 400,
+  bg = "white"
+)
+
+ggsave(
+  filename = file.path(fig_dir, "model_comparison_by_spec.pdf"),
+  plot = fig_model_compare_by_spec,
+  width = 16,
+  height = 10,
+  bg = "white"
+)
+```
+
+```{r plot-random-forest-importance}
+# Required plotting packages
+required_rf_plot_packages <- c("ggplot2", "scales")
+missing_rf_plot_packages <- required_rf_plot_packages[
+  !vapply(required_rf_plot_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_rf_plot_packages) > 0) {
+  stop(
+    paste0(
+      "Install the following packages before running this chunk: ",
+      paste(missing_rf_plot_packages, collapse = ", ")
+    )
+  )
+}
+
+library(ggplot2)
+library(scales)
+
+# Defensive check for the retained two-spec machine-learning objects
+required_rf_objects <- c("results_4q_ml_25_to_2019", "results_4q_ml_23_to_2023")
+missing_rf_objects <- required_rf_objects[!vapply(required_rf_objects, exists, logical(1))]
+
+if (length(missing_rf_objects) > 0) {
+  stop(
+    paste0(
+      "The following objects are required for the random-forest importance figure: ",
+      paste(missing_rf_objects, collapse = ", "),
+      ". Run the two-spec ML estimation block first."
+    )
+  )
+}
+
+# Helper for within-facet variable ordering
+reorder_within <- function(x, by, within, fun = mean, sep = "___", ...) {
+  new_x <- paste(x, within, sep = sep)
+  stats::reorder(new_x, by, FUN = fun)
+}
+
+scale_y_reordered <- function(..., sep = "___") {
+  scale_y_discrete(
+    labels = function(x) gsub(paste0(sep, ".+$"), "", x),
+    ...
+  )
+}
+
+# Publication-facing variable labels
+pretty_variable_labels <- c(
+  assets_u = "Assets",
+  log_assets = "Log Assets",
+  loans_u = "Loans",
+  deposits_u = "Deposits",
+  equity_assets = "Equity / Assets",
+  deposit_assets = "Deposits / Assets",
+  brokered_amt = "Brokered Deposits",
+  brokered_assets = "Brokered Deposits / Assets",
+  loans_deposits = "Loans / Deposits",
+  cash_assets = "Cash / Assets",
+  sec_assets = "Securities / Assets",
+  cre_share = "CRE Share",
+  heloc_share = "HELOC Share",
+  ci_share = "C&I Share",
+  allowance_u = "Allowance",
+  allowance_ratio = "Allowance Ratio",
+  interest_income_assets = "Interest Income / Assets",
+  interest_expense_assets = "Interest Expense / Assets",
+  net_interest_income_assets = "Net Interest Income / Assets",
+  noninterest_income_assets = "Noninterest Income / Assets",
+  noninterest_expense_assets = "Noninterest Expense / Assets",
+  net_income_assets = "Net Income / Assets",
+  tier1_ratio = "Tier 1 Capital Ratio",
+  total_cap_ratio = "Total Capital Ratio",
+  leverage_ratio = "Leverage Ratio"
+)
+
+# Helper function for extracting top random-forest importance
+extract_rf_importance_plot_data <- function(results_ml, spec_name, spec_label, top_n = 12L) {
+  rf_model <- results_ml$fitted_models[[1]]$random_forest
+  
+  rf_dt <- data.table(
+    spec_name = spec_name,
+    spec_label = spec_label,
+    variable = names(rf_model$variable.importance),
+    rf_importance = as.numeric(rf_model$variable.importance)
+  )
+  
+  rf_dt[
+    ,
+    variable_label := fifelse(
+      variable %in% names(pretty_variable_labels),
+      pretty_variable_labels[variable],
+      gsub("_", " ", variable)
+    )
+  ]
+  
+  rf_dt <- rf_dt[order(-rf_importance)][seq_len(min(top_n, .N))]
+  
+  rf_dt[
+    ,
+    variable_plot := reorder_within(
+      x = variable_label,
+      by = rf_importance,
+      within = spec_label
+    )
+  ]
+  
+  rf_dt[
+    ,
+    importance_label := scales::number(rf_importance, accuracy = 0.1)
+  ]
+  
+  rf_dt[]
+}
+
+# Top-importance tables for both retained specifications
+rf_plot_data <- rbindlist(
+  list(
+    extract_rf_importance_plot_data(
+      results_ml = results_4q_ml_25_to_2019,
+      spec_name = "4q_25_to_2019",
+      spec_label = "4Q, 25 variables\nTest window: 2011-2019",
+      top_n = 12L
+    ),
+    extract_rf_importance_plot_data(
+      results_ml = results_4q_ml_23_to_2023,
+      spec_name = "4q_23_to_2023",
+      spec_label = "4Q, 23 variables\nTest window: 2011-2023",
+      top_n = 12L
+    )
+  ),
+  use.names = TRUE,
+  fill = TRUE
+)
+
+# Panel colors
+rf_spec_palette <- c(
+  "4Q, 25 variables\nTest window: 2011-2019" = "#1B3A57",
+  "4Q, 23 variables\nTest window: 2011-2023" = "#2A9D8F"
+)
+
+# Main publication-style figure
+fig_rf_importance <- ggplot(
+  rf_plot_data,
+  aes(x = rf_importance, y = variable_plot, fill = spec_label)
+) +
+  geom_col(width = 0.72, show.legend = FALSE) +
+  geom_text(
+    aes(label = importance_label),
+    hjust = -0.10,
+    size = 3.3,
+    fontface = "bold",
+    color = "black"
+  ) +
+  facet_wrap(
+    ~ spec_label,
+    ncol = 2,
+    scales = "free_y"
+  ) +
+  scale_y_reordered() +
+  scale_fill_manual(values = rf_spec_palette) +
+  scale_x_continuous(
+    labels = scales::label_number(accuracy = 1),
+    expand = expansion(mult = c(0.00, 0.16))
+  ) +
+  labs(
+    title = "Random Forest Variable Importance for 4-Quarter-Ahead Bank Failure Prediction",
+    subtitle = paste(
+      "Top 12 predictors in each retained fixed-origin specification.",
+      "Higher values indicate greater contribution to the model's splits."
+    ),
+    x = "Random Forest Importance",
+    y = NULL,
+    caption = paste(
+      "Importance is based on the fitted ranger model stored in each specification.",
+      "These values reflect predictive contribution, not directional effect."
+    )
+  ) +
+  coord_cartesian(clip = "off") +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(size = 16, face = "bold"),
+    plot.subtitle = element_text(size = 11, margin = margin(b = 10)),
+    plot.caption = element_text(size = 9, hjust = 0, margin = margin(t = 10)),
+    strip.text = element_text(size = 11, face = "bold"),
+    axis.title.x = element_text(size = 11, face = "bold"),
+    axis.text.x = element_text(size = 9),
+    axis.text.y = element_text(size = 10, face = "bold"),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    panel.grid.major.x = element_line(color = "grey85", linewidth = 0.35),
+    panel.spacing.x = grid::unit(1.5, "lines"),
+    plot.margin = margin(10, 26, 10, 10)
+  )
+
+fig_rf_importance
+
+# Save figure outputs
+fig_dir <- file.path(out_dir, "figures")
+if (!dir.exists(fig_dir)) {
+  dir.create(fig_dir, recursive = TRUE)
+}
+
+ggsave(
+  filename = file.path(fig_dir, "random_forest_importance_by_spec.png"),
+  plot = fig_rf_importance,
+  width = 14,
+  height = 8.5,
+  dpi = 400,
+  bg = "white"
+)
+
+ggsave(
+  filename = file.path(fig_dir, "random_forest_importance_by_spec.pdf"),
+  plot = fig_rf_importance,
+  width = 14,
+  height = 8.5,
+  bg = "white"
+)
+```
+
+```{r plot-logit-direction}
+# Required plotting package
+if (!requireNamespace("ggplot2", quietly = TRUE)) {
+  stop("Package 'ggplot2' is required. Install it with install.packages('ggplot2').")
+}
+
+library(ggplot2)
+
+# Defensive object checks
+required_direction_objects <- c(
+  "model_setup_4q_25_to_2019",
+  "model_setup_4q_23_to_2023",
+  "prepare_train_test_matrices"
+)
+
+missing_direction_objects <- required_direction_objects[
+  !vapply(required_direction_objects, exists, logical(1))
+]
+
+if (length(missing_direction_objects) > 0) {
+  stop(
+    paste0(
+      "The following objects are required for the logit direction figure: ",
+      paste(missing_direction_objects, collapse = ", "),
+      ". Run the model-setup and econometric helper chunks first."
+    )
+  )
+}
+
+# Helper for extracting the single fixed-origin split name
+get_only_split_name <- function(model_setup) {
+  split_names <- names(model_setup$splits)
+  if (length(split_names) != 1L) {
+    stop("Expected exactly one split in model_setup$splits")
+  }
+  split_names[[1]]
+}
+
+# Helper for within-facet ordering
+reorder_within <- function(x, by, within, fun = mean, sep = "___", ...) {
+  new_x <- paste(x, within, sep = sep)
+  stats::reorder(new_x, by, FUN = fun)
+}
+
+scale_y_reordered <- function(..., sep = "___") {
+  scale_y_discrete(
+    labels = function(x) gsub(paste0(sep, ".+$"), "", x),
+    ...
+  )
+}
+
+# Publication-facing variable labels
+pretty_variable_labels <- c(
+  tier1_ratio = "Tier 1 Capital Ratio",
+  total_cap_ratio = "Total Capital Ratio",
+  leverage_ratio = "Leverage Ratio",
+  equity_assets = "Equity / Assets",
+  deposit_assets = "Deposits / Assets",
+  brokered_assets = "Brokered Deposits / Assets",
+  loans_deposits = "Loans / Deposits",
+  cash_assets = "Cash / Assets",
+  sec_assets = "Securities / Assets",
+  cre_share = "CRE Share",
+  heloc_share = "HELOC Share",
+  ci_share = "C&I Share",
+  allowance_ratio = "Allowance Ratio",
+  net_interest_income_assets = "Net Interest Income / Assets",
+  noninterest_income_assets = "Noninterest Income / Assets",
+  noninterest_expense_assets = "Noninterest Expense / Assets",
+  net_income_assets = "Net Income / Assets"
+)
+
+# Variables emphasized in the main-text interpretation
+direction_focus_vars <- c(
+  "tier1_ratio",
+  "total_cap_ratio",
+  "leverage_ratio",
+  "equity_assets",
+  "deposit_assets",
+  "brokered_assets",
+  "loans_deposits",
+  "cash_assets",
+  "sec_assets",
+  "cre_share",
+  "heloc_share",
+  "ci_share",
+  "allowance_ratio",
+  "net_interest_income_assets",
+  "noninterest_income_assets",
+  "noninterest_expense_assets",
+  "net_income_assets"
+)
+
+# Helper for fitting an interpretable logit and returning standardized effects
+extract_logit_direction_plot_data <- function(model_setup, spec_name, spec_label) {
+  split_name <- get_only_split_name(model_setup)
+  prep <- prepare_train_test_matrices(model_setup = model_setup, split_name = split_name)
+  
+  train_dt <- copy(prep$train_dt)
+  predictors <- prep$predictors
+  
+  glm_formula <- as.formula(
+    paste("target_y ~", paste(predictors, collapse = " + "))
+  )
+  
+  logit_warning_messages <- character()
+  
+  logit_fit <- withCallingHandlers(
+    stats::glm(
+      formula = glm_formula,
+      data = train_dt,
+      family = stats::binomial(link = "logit"),
+      control = stats::glm.control(maxit = 50)
+    ),
+    warning = function(w) {
+      logit_warning_messages <<- c(logit_warning_messages, conditionMessage(w))
+      invokeRestart("muffleWarning")
+    }
+  )
+  
+  coef_mat <- summary(logit_fit)$coefficients
+  coef_dt <- as.data.table(coef_mat, keep.rownames = "variable")
+  setnames(coef_dt, c("variable", "estimate", "std_error", "z_value", "p_value"))
+  
+  # Robust winsorization helper for scaling the interpretation figure
+  winsorize_vec <- function(x, p = 0.01) {
+    q <- stats::quantile(x, probs = c(p, 1 - p), na.rm = TRUE, type = 7)
+    x <- pmax(x, q[1])
+    x <- pmin(x, q[2])
+    x
+  }
+  
+  # Robust scale table based on winsorized training-sample predictors
+  robust_scale_dt <- rbindlist(
+    lapply(predictors, function(v) {
+      x <- suppressWarnings(as.numeric(train_dt[[v]]))
+      xw <- winsorize_vec(x, p = 0.01)
+      rsd <- stats::sd(xw, na.rm = TRUE)
+      if (!is.finite(rsd) || is.na(rsd) || rsd == 0) rsd <- 1
+      data.table(
+        variable = v,
+        robust_sd = rsd
+      )
+    })
+  )
+  
+  coef_dt <- merge(coef_dt, robust_scale_dt, by = "variable", all.x = TRUE)
+  coef_dt <- coef_dt[variable != "(Intercept)"]
+  
+  coef_dt[
+    ,
+    `:=`(
+      standardized_effect = estimate * robust_sd,
+      standardized_ci_low = (estimate - 1.96 * std_error) * robust_sd,
+      standardized_ci_high = (estimate + 1.96 * std_error) * robust_sd,
+      spec_name = spec_name,
+      spec_label = spec_label
+    )
+  ]
+  
+  coef_dt <- coef_dt[
+    variable %in% direction_focus_vars &
+      is.finite(standardized_effect) &
+      is.finite(standardized_ci_low) &
+      is.finite(standardized_ci_high)
+  ]
+  
+  # Keep stable, economically interpretable coefficients for the main figure
+  coef_dt <- coef_dt[
+    abs(z_value) >= 1.645 &
+      std_error < 10 &
+      abs(estimate) < 1000
+  ]
+  
+  coef_dt[
+    ,
+    variable_label := fifelse(
+      variable %in% names(pretty_variable_labels),
+      pretty_variable_labels[variable],
+      gsub("_", " ", variable)
+    )
+  ]
+  
+  coef_dt[
+    ,
+    direction_label := fifelse(
+      standardized_effect > 0,
+      "More of variable \u2192 higher failure risk",
+      "More of variable \u2192 lower failure risk"
+    )
+  ]
+  
+  coef_dt <- coef_dt[order(abs(standardized_effect), decreasing = TRUE)]
+  coef_dt <- coef_dt[seq_len(min(10L, .N))]
+  
+  coef_dt[
+    ,
+    variable_plot := reorder_within(
+      x = variable_label,
+      by = abs(standardized_effect),
+      within = spec_label
+    )
+  ]
+  
+  coef_dt[]
+}
+
+# Extract plot data for both retained specifications
+logit_direction_plot_data <- rbindlist(
+  list(
+    extract_logit_direction_plot_data(
+      model_setup = model_setup_4q_25_to_2019,
+      spec_name = "4q_25_to_2019",
+      spec_label = "4Q, 25 variables\nTest window: 2011-2019"
+    ),
+    extract_logit_direction_plot_data(
+      model_setup = model_setup_4q_23_to_2023,
+      spec_name = "4q_23_to_2023",
+      spec_label = "4Q, 23 variables\nTest window: 2011-2023"
+    )
+  ),
+  use.names = TRUE,
+  fill = TRUE
+)
+
+# Color palette by direction
+direction_palette <- c(
+  "More of variable \u2192 higher failure risk" = "#C8553D",
+  "More of variable \u2192 lower failure risk" = "#1B3A57"
+)
+
+# Main publication-style figure
+fig_logit_direction <- ggplot(
+  logit_direction_plot_data,
+  aes(
+    x = standardized_effect,
+    y = variable_plot,
+    color = direction_label
+  )
+) +
+  geom_vline(
+    xintercept = 0,
+    linewidth = 0.6,
+    color = "grey55",
+    linetype = "dashed"
+  ) +
+  geom_errorbar(
+  aes(xmin = standardized_ci_low, xmax = standardized_ci_high),
+  orientation = "y",
+  width = 0.18,
+  linewidth = 0.8,
+  alpha = 0.85
+) +
+  geom_point(size = 3.2) +
+  facet_wrap(
+    ~ spec_label,
+    ncol = 2,
+    scales = "free_y"
+  ) +
+  scale_y_reordered() +
+  scale_color_manual(values = direction_palette) +
+  labs(
+    title = "Directional Effects from Fixed-Origin Logistic Regression",
+    subtitle = paste(
+      "Standardized logit coefficients with 95% confidence intervals.",
+      "Positive values indicate higher predicted failure risk."
+    ),
+    x = "Standardized Logit Effect",
+    y = NULL,
+    color = NULL,
+    caption = paste(
+      "Only stable, economically interpretable variables are shown.",
+      "These effects are estimated on the fixed-origin training sample for each retained specification."
+    )
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    legend.text = element_text(size = 10),
+    plot.title = element_text(size = 16, face = "bold"),
+    plot.subtitle = element_text(size = 11, margin = margin(b = 10)),
+    plot.caption = element_text(size = 9, hjust = 0, margin = margin(t = 10)),
+    strip.text = element_text(size = 11, face = "bold"),
+    axis.title.x = element_text(size = 11, face = "bold"),
+    axis.text.x = element_text(size = 9),
+    axis.text.y = element_text(size = 10, face = "bold"),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    panel.grid.major.x = element_line(color = "grey85", linewidth = 0.35),
+    panel.spacing.x = grid::unit(1.5, "lines"),
+    plot.margin = margin(10, 20, 10, 10)
+  )
+
+fig_logit_direction
+
+# Save figure outputs
+fig_dir <- file.path(out_dir, "figures")
+if (!dir.exists(fig_dir)) {
+  dir.create(fig_dir, recursive = TRUE)
+}
+
+ggsave(
+  filename = file.path(fig_dir, "logit_direction_by_spec.png"),
+  plot = fig_logit_direction,
+  width = 14,
+  height = 8.5,
+  dpi = 400,
+  bg = "white"
+)
+
+ggsave(
+  filename = file.path(fig_dir, "logit_direction_by_spec.pdf"),
+  plot = fig_logit_direction,
+  width = 14,
+  height = 8.5,
+  bg = "white"
+)
+```
+
+
+
+```{r plot-watchlist-screening}
+# Required plotting packages
+required_watchlist_plot_packages <- c("dplyr", "ggplot2", "scales")
+missing_watchlist_plot_packages <- required_watchlist_plot_packages[
+  !vapply(required_watchlist_plot_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_watchlist_plot_packages) > 0) {
+  stop(
+    paste0(
+      "Install the following packages before running this chunk: ",
+      paste(missing_watchlist_plot_packages, collapse = ", ")
+    )
+  )
+}
+
+library(dplyr)
+library(ggplot2)
+library(scales)
+
+# Defensive object checks
+required_watchlist_objects <- c(
+  "results_4q_25_to_2019",
+  "results_4q_23_to_2023",
+  "results_4q_ml_25_to_2019",
+  "results_4q_ml_23_to_2023"
+)
+
+missing_watchlist_objects <- required_watchlist_objects[
+  !vapply(required_watchlist_objects, exists, logical(1))
+]
+
+if (length(missing_watchlist_objects) > 0) {
+  stop(
+    paste0(
+      "The following objects are required for the watchlist figure: ",
+      paste(missing_watchlist_objects, collapse = ", "),
+      ". Run the econometric and ML estimation blocks first."
+    )
+  )
+}
+
+# Helper for within-facet ordering
+reorder_within <- function(x, by, within, fun = mean, sep = "___", ...) {
+  new_x <- paste(x, within, sep = sep)
+  stats::reorder(new_x, by, FUN = fun)
+}
+
+scale_y_reordered <- function(..., sep = "___") {
+  scale_y_discrete(
+    labels = function(x) gsub(paste0(sep, ".+$"), "", x),
+    ...
+  )
+}
+
+# Publication-facing model labels
+pretty_model_labels <- c(
+  logit = "Logit",
+  ridge = "Ridge",
+  lasso = "Lasso",
+  random_forest = "Random Forest",
+  xgboost_unweighted = "XGBoost\nUnweighted",
+  xgboost_weighted_conservative = "XGBoost\nWeighted"
+)
+
+# Econometric test-set metrics
+watchlist_glm_metrics <- bind_rows(
+  results_4q_25_to_2019$metrics %>%
+    filter(sample == "test") %>%
+    transmute(
+      spec_name = "4q_25_to_2019",
+      model = model,
+      prevalence = prevalence,
+      top_0.25percent_precision = top_0.25percent_precision,
+      top_0.25percent_capture = top_0.25percent_capture
+    ),
+  results_4q_23_to_2023$metrics %>%
+    filter(sample == "test") %>%
+    transmute(
+      spec_name = "4q_23_to_2023",
+      model = model,
+      prevalence = prevalence,
+      top_0.25percent_precision = top_0.25percent_precision,
+      top_0.25percent_capture = top_0.25percent_capture
+    )
+)
+
+# Machine-learning test-set metrics
+watchlist_ml_metrics <- bind_rows(
+  results_4q_ml_25_to_2019$metrics %>%
+    transmute(
+      spec_name = "4q_25_to_2019",
+      model = model,
+      prevalence = positives_test / n_test,
+      top_0.25percent_precision = top_0.25percent_precision,
+      top_0.25percent_capture = top_0.25percent_capture
+    ),
+  results_4q_ml_23_to_2023$metrics %>%
+    transmute(
+      spec_name = "4q_23_to_2023",
+      model = model,
+      prevalence = positives_test / n_test,
+      top_0.25percent_precision = top_0.25percent_precision,
+      top_0.25percent_capture = top_0.25percent_capture
+    )
+)
+
+# Combined watchlist-performance table
+watchlist_plot_data <- bind_rows(
+  watchlist_glm_metrics,
+  watchlist_ml_metrics
+) %>%
+  mutate(
+    spec_label = case_when(
+      spec_name == "4q_25_to_2019" ~ "4Q, 25 variables\nTest window: 2011-2019",
+      spec_name == "4q_23_to_2023" ~ "4Q, 23 variables\nTest window: 2011-2023",
+      TRUE ~ spec_name
+    ),
+    model_label = case_when(
+      model %in% names(pretty_model_labels) ~ pretty_model_labels[model],
+      TRUE ~ model
+    ),
+    lift_vs_baseline = top_0.25percent_precision / prevalence,
+    label_text = paste0(
+      scales::percent(top_0.25percent_precision, accuracy = 0.1),
+      " | ",
+      scales::number(lift_vs_baseline, accuracy = 0.1),
+      "\u00D7"
+    )
+  )
+
+# Model ordering within each specification
+watchlist_plot_data <- watchlist_plot_data %>%
+  mutate(
+    model_plot = reorder_within(
+      x = model_label,
+      by = top_0.25percent_precision,
+      within = spec_label
+    )
+  )
+
+# Distinct baseline-prevalence values for reference lines
+baseline_line_data <- watchlist_plot_data %>%
+  distinct(spec_label, prevalence)
+
+# Color palette
+watchlist_palette <- c(
+  "Logit" = "#1B3A57",
+  "Random Forest" = "#2A9D8F",
+  "Ridge" = "#4C78A8",
+  "XGBoost\nUnweighted" = "#E09F3E",
+  "XGBoost\nWeighted" = "#C8553D",
+  "Lasso" = "#B279A2"
+)
+
+# Main publication-style figure
+fig_watchlist_screening <- ggplot(
+  watchlist_plot_data,
+  aes(y = model_plot)
+) +
+  geom_vline(
+    data = baseline_line_data,
+    aes(xintercept = prevalence),
+    linewidth = 0.8,
+    linetype = "dashed",
+    color = "grey45"
+  ) +
+  geom_segment(
+    aes(
+      x = prevalence,
+      xend = top_0.25percent_precision,
+      yend = model_plot
+    ),
+    linewidth = 1.0,
+    color = "grey78"
+  ) +
+  geom_point(
+    aes(x = prevalence),
+    size = 2.5,
+    shape = 21,
+    fill = "white",
+    color = "grey30",
+    stroke = 0.9
+  ) +
+  geom_point(
+    aes(x = top_0.25percent_precision, color = model_label),
+    size = 3.6,
+    show.legend = FALSE
+  ) +
+  geom_text(
+    aes(
+      x = top_0.25percent_precision,
+      label = label_text,
+      color = model_label
+    ),
+    hjust = -0.10,
+    size = 3.2,
+    fontface = "bold",
+    show.legend = FALSE
+  ) +
+  facet_wrap(
+    ~ spec_label,
+    ncol = 2,
+    scales = "free_y"
+  ) +
+  scale_y_reordered() +
+  scale_color_manual(values = watchlist_palette) +
+  scale_x_continuous(
+    labels = scales::label_percent(accuracy = 0.1),
+    expand = expansion(mult = c(0.01, 0.28))
+  ) +
+  labs(
+    title = "Failure Concentration in the Top-0.25% Watchlist",
+    subtitle = paste(
+      "Dashed line marks baseline failure prevalence in the test set.",
+      "Colored point shows the failure rate among observations flagged in the highest-risk 0.25%."
+    ),
+    x = "Failure Rate",
+    y = NULL,
+    caption = paste(
+      "Labels show: top-0.25% precision | lift relative to baseline prevalence.",
+      "Longer segments indicate stronger watchlist enrichment."
+    )
+  ) +
+  coord_cartesian(clip = "off") +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(size = 16, face = "bold"),
+    plot.subtitle = element_text(size = 11, margin = margin(b = 10)),
+    plot.caption = element_text(size = 9, hjust = 0, margin = margin(t = 10)),
+    strip.text = element_text(size = 11, face = "bold"),
+    axis.title.x = element_text(size = 11, face = "bold"),
+    axis.text.x = element_text(size = 9),
+    axis.text.y = element_text(size = 10, face = "bold"),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    panel.grid.major.x = element_line(color = "grey85", linewidth = 0.35),
+    panel.spacing.x = grid::unit(1.6, "lines"),
+    plot.margin = margin(10, 34, 10, 10)
+  )
+
+fig_watchlist_screening
+
+# Save figure outputs
+fig_dir <- file.path(out_dir, "figures")
+if (!dir.exists(fig_dir)) {
+  dir.create(fig_dir, recursive = TRUE)
+}
+
+ggsave(
+  filename = file.path(fig_dir, "watchlist_screening_by_spec.png"),
+  plot = fig_watchlist_screening,
+  width = 15,
+  height = 8.5,
+  dpi = 400,
+  bg = "white"
+)
+
+ggsave(
+  filename = file.path(fig_dir, "watchlist_screening_by_spec.pdf"),
+  plot = fig_watchlist_screening,
+  width = 15,
+  height = 8.5,
+  bg = "white"
+)
+```
+
+```{r plot-failures-by-year}
+library(data.table)
+library(ggplot2)
+library(scales)
+
+# Raw failed-bank file path
+failed_path <- "/Users/ryanshakiba/Desktop/Final Thesis/DataSets/FailedBanks.csv"
+
+# Read raw FDIC failed-bank list
+failed_dt <- fread(
+  failed_path,
+  encoding = "Latin-1"
+)
+
+# Clean column names
+setnames(
+  failed_dt,
+  names(failed_dt),
+  trimws(gsub("\u00A0", "", names(failed_dt)))
+)
+
+# Parse closing date and extract year
+failed_dt[, closing_date := as.Date(`Closing Date`, format = "%d-%b-%y")]
+failed_dt[, closing_year := as.integer(format(closing_date, "%Y"))]
+
+# Count failures by year and keep 2001-2024
+failures_by_year <- failed_dt[
+  closing_year >= 2001 & closing_year <= 2024,
+  .(failures = .N),
+  by = closing_year
+][
+  CJ(closing_year = 2001:2024),
+  on = "closing_year"
+][
+  is.na(failures), failures := 0
+]
+
+# Thesis-ready plot
+fig_failures_by_year <- ggplot(
+  failures_by_year,
+  aes(x = factor(closing_year), y = failures)
+) +
+  geom_col(width = 0.8, fill = "steelblue4") +
+  geom_text(
+    aes(label = failures),
+    vjust = -0.25,
+    size = 3.2
+  ) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.08)),
+    breaks = pretty_breaks(n = 8)
+  ) +
+  labs(
+    title = "U.S. Bank Failures by Year, 2001-2024",
+    x = "Year",
+    y = "Number of Failed Banks",
+    caption = "Source: FDIC Failed Bank List"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    axis.title = element_text(face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_blank(),
+    plot.caption = element_text(hjust = 0)
+  )
+
+print(fig_failures_by_year)
+
+# Save figure
+ggsave(
+  filename = file.path(out_dir, "figures", "failures_by_year_2001_2024.png"),
+  plot = fig_failures_by_year,
+  width = 10,
+  height = 6,
+  dpi = 300
+)
+```
+
